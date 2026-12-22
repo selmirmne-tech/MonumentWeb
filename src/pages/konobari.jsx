@@ -101,7 +101,6 @@ export default function Konobari() {
   const [stornoStage, setStornoStage] = useState("");
   const [stornoSuccess, setStornoSuccess] = useState(false);
   const [stornoAlertMsg, setStornoAlertMsg] = useState("");
-  const [fiskalFilter, setFiskalFilter] = useState("all"); // all | pending | attention
   const [fiskalActionOrderId, setFiskalActionOrderId] = useState("");
   const [bulkChecking, setBulkChecking] = useState(false);
 
@@ -212,37 +211,13 @@ export default function Konobari() {
   const isOrderPendingAny = (o) =>
     (!o.obrisano && resolveFiscalStatus(o) === FISCAL_STATUS.PENDING && Number(o.fiskalInvoiceId || 0) > 0) ||
     (resolveFiscalStornoStatus(o) === FISCAL_STORNO_STATUS.PENDING && Number(o.fiskalCorrectiveInvoiceId || 0) > 0);
-  const isOrderAttentionAny = (o) => {
-    const sst = resolveFiscalStornoStatus(o);
-    return (
-      (!o.obrisano && needsAttention(o)) ||
-      sst === FISCAL_STORNO_STATUS.PENDING ||
-      sst === FISCAL_STORNO_STATUS.ERROR ||
-      sst === FISCAL_STORNO_STATUS.UNKNOWN ||
-      sst === FISCAL_STORNO_STATUS.IN_PROGRESS
-    );
-  };
-
   const waiterPendingCount = useMemo(
     () => waiterReceipts.filter(isOrderPendingAny).length,
     [waiterReceipts]
   );
-  const waiterAttentionCount = useMemo(
-    () => waiterReceipts.filter(isOrderAttentionAny).length,
-    [waiterReceipts]
-  );
-  const filteredWaiterReceipts = useMemo(() => {
-    if (fiskalFilter === "pending") {
-      return waiterReceipts.filter(isOrderPendingAny);
-    }
-    if (fiskalFilter === "attention") {
-      return waiterReceipts.filter(isOrderAttentionAny);
-    }
-    return waiterReceipts;
-  }, [waiterReceipts, fiskalFilter]);
   const waiterReceiptGroups = useMemo(() => {
     const groups = [];
-    filteredWaiterReceipts.forEach((order) => {
+    waiterReceipts.forEach((order) => {
       const date = parseStatusDate(order.status);
       const key = date ? `${date.getFullYear()}-${date.getMonth()}-${date.getDate()}` : "unknown-date";
       let group = groups[groups.length - 1];
@@ -253,7 +228,7 @@ export default function Konobari() {
       group.orders.push(order);
     });
     return groups;
-  }, [filteredWaiterReceipts]);
+  }, [waiterReceipts]);
 
   // Selected waiter is encoded in the URL so receipts can be refreshed directly.
   const selectedWaiter = useMemo(() => {
@@ -801,34 +776,8 @@ export default function Konobari() {
             <div style={{ fontSize: 14, opacity: 0.9, marginTop: 4 }}>{formatMoney(waiterReceipts.reduce((sum, order) => sum + (order.obrisano === true ? 0 : parsePrice(order.totalPrice)), 0))}</div>
           </div>
 
-          <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center", marginBottom: 12 }}>
-            {[
-              { key: "all", label: `Svi (${waiterReceipts.length})` },
-              { key: "pending", label: `Čeka JIKR (${waiterPendingCount})` },
-              { key: "attention", label: `Greška / Provjera (${waiterAttentionCount})` },
-            ].map((chip) => {
-              const active = fiskalFilter === chip.key;
-              return (
-                <button
-                  key={chip.key}
-                  type="button"
-                  onClick={() => setFiskalFilter(chip.key)}
-                  style={{
-                    padding: "7px 12px",
-                    borderRadius: 999,
-                    border: active ? "1.5px solid #176b55" : "1px solid #cbd5e1",
-                    background: active ? "#176b55" : "white",
-                    color: active ? "white" : "#334155",
-                    fontSize: 12,
-                    fontWeight: 800,
-                    cursor: "pointer",
-                  }}
-                >
-                  {chip.label}
-                </button>
-              );
-            })}
-            {waiterPendingCount > 0 && (
+          {waiterPendingCount > 0 && (
+            <div style={{ display: "flex", justifyContent: "flex-end", marginBottom: 12 }}>
               <button
                 type="button"
                 disabled={bulkChecking}
@@ -847,8 +796,8 @@ export default function Konobari() {
               >
                 {bulkChecking ? "Provjeravam…" : `Provjeri sve (${waiterPendingCount})`}
               </button>
-            )}
-          </div>
+            </div>
+          )}
         </div>
 
         <div style={{ maxWidth: 820, margin: "0 auto", padding: "2px 19px 24px" }}>
