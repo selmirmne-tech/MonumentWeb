@@ -1,3 +1,3 @@
 // Ovdje ce biti verzija! 
-// PicerijaBordo/AppUpdateRestoran/versionCode in Firebase.
-export const APP_VERSION = "30112027";
+// Firebase putanja: ROOT_RESTORAN/AppUpdateRestoran/versionCode.
+export const APP_VERSION = "30112028";

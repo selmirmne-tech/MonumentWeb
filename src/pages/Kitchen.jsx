@@ -1193,6 +1193,7 @@ const getWaitMinutes = (order, nowTs) => {
         VrijemeNarucivanja: finalOrder.time || "",
         itemTypes: Array.isArray(finalOrder.itemTypes) ? finalOrder.itemTypes : [],
         stockItems: Array.isArray(finalOrder.stockItems) ? finalOrder.stockItems : [],
+        ...(Array.isArray(finalOrder[N.FISKAL_ITEMS]) ? { [N.FISKAL_ITEMS]: finalOrder[N.FISKAL_ITEMS] } : {}),
         foodCompleted: true, drinkCompleted: true,
       };
 

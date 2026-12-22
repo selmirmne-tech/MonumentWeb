@@ -16,6 +16,15 @@ export const currencySettingRef = () =>
 export const kitchenOrdersTogetherSettingRef = () =>
   child(child(rootRestoran(), N.APP_SETTINGS), N.KITCHEN_ORDERS_TOGETHER);
 
+export const fiskalSettingsRef = () =>
+  child(child(rootRestoran(), N.APP_SETTINGS), N.FISKALIZACIJA);
+
+export const stornoRequestSettingsRef = () =>
+  child(child(rootRestoran(), N.APP_SETTINGS), "StornoRequests");
+
+export const receiptClosingSettingRef = () =>
+  child(fiskalSettingsRef(), "allowReceiptClosing");
+
 export const voiceUsageRef = () =>
   child(rootRestoran(), N.VOICE_USAGE);
 
@@ -34,6 +43,19 @@ export const menuData = () =>
 
 export const menuDrinkItems = () =>
   child(menuRestoran(), N.MENU_PODACI_PICE);
+
+export const menuFirmeItems = () =>
+  child(menuRestoran(), N.MENU_PODACI_FIRME);
+
+export const menuItemRef = (menuNode, menuItemId) => {
+  const safeNode =
+    menuNode === N.MENU_PODACI_PICE
+      ? N.MENU_PODACI_PICE
+      : menuNode === N.MENU_PODACI_FIRME
+        ? N.MENU_PODACI_FIRME
+        : N.MENU_PODACI;
+  return child(child(menuRestoran(), safeNode), String(menuItemId));
+};
 
 export const menuShowFood = () =>
   child(menuRestoran(), N.MENU_SHOW_FOOD);

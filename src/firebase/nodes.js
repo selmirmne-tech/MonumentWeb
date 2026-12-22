@@ -3,10 +3,11 @@
 //ROOT_RESTORAN PROMENI
 //DATUM APK I TO JE TO
 //AUTOLOGIN U RAR FAJLU! 
-export const ROOT_RESTORAN = "Monument";
+export const ROOT_RESTORAN = "RestoranPizzerijaLira";
 export const APP_SETTINGS = "AppSettings";
 export const CURRENCY = "currency";
 export const KITCHEN_ORDERS_TOGETHER = "kitchenOrdersTogether";
+export const FISKALIZACIJA = "Fiskalizacija";
 export const ORDERS_RESTORAN = "OrdersRestoran";
 export const ORDER_PREPARATION_FOOD = "priprema";
 export const ORDER_PREPARATION_DRINKS = "priprema1";
@@ -14,6 +15,12 @@ export const MENU_RESTORAN = "Menu";
 export const VOICE_USAGE = "voice";
 export const MENU_PODACI = "Podaci";
 export const MENU_PODACI_PICE = "Podaci1";
+export const MENU_PODACI_FIRME = "Podaci2";
+export const MENU_TAX_LABEL = "taxLabel";
+export const MENU_TAX_RATE = "taxRate";
+export const MENU_UOM = "uom";
+export const MENU_FISKAL_UUID = "fiskalArticleUuid";
+export const FISKAL_ITEMS = "fiskalItems";
 export const MENU_STANJE = "stanje";
 export const STOCK_ITEMS = "stockItems";
 export const STOCK_ITEM_ID = "menuItemId";
@@ -21,6 +28,7 @@ export const STOCK_ITEM_QUANTITY = "quantity";
 export const RECEIPT_STOCK_RETURNED = "stockReturned";
 export const MENU_SHOW_FOOD = "showHrana";
 export const MENU_SHOW_DRINKS = "showPice";
+export const MENU_SHOW_FIRME = "showFirme";
 export const MENU_CREATE_AT = "createAt";
 export const MENU_CREATE_AT_MILLIS = "createAtMillis";
 export const EXPIRE = "Expire";

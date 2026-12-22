@@ -1,9 +1,30 @@
 import { useEffect, useState } from "react";
 import { onValue, child, update } from "firebase/database";
-import { completeOrdersRestoran, completeOrderRef } from "../firebase/refs";
+import { completeOrdersRestoran, completeOrderRef, fiskalSettingsRef, receiptClosingSettingRef, stornoRequestSettingsRef } from "../firebase/refs";
 import * as N from "../firebase/nodes";
 import { useCurrency } from "../contexts/CurrencyContext";
 import { sendStornoRequestPush } from "../utils/kitchenNotifications";
+import {
+  checkAllPendingInvoices,
+  checkPendingCorrectiveStatus,
+  checkPendingInvoiceStatus,
+  fetchInvoiceCopyPdfUrl,
+  fiskalizujRacun,
+  flushUnsyncedLocalRecords,
+  reconcileUnknownInvoice,
+  registerInitialDeposit,
+  resetUnknownAfterManualCheck,
+} from "../utils/fiskalService";
+import {
+  FISCAL_STATUS,
+  FISCAL_STORNO_STATUS,
+  fiscalStatusMeta,
+  fiscalStornoMeta,
+  isReceiptFiscalizedOrPending,
+  needsAttention,
+  resolveFiscalStatus,
+  resolveFiscalStornoStatus,
+} from "../utils/fiskalState";
 
 export default function Racuni() {
   const { formatCurrency } = useCurrency();
@@ -21,12 +42,64 @@ useEffect(() => {
   const [error, setError] = useState(null);
   const [isOffline, setIsOffline] = useState(!navigator.onLine);
 
-  const [selectedOrder, setSelectedOrder] = useState(null);
+  const [selectedOrderId, setSelectedOrderId] = useState(null);
+  const selectedOrder = selectedOrderId
+    ? orders.find((o) => o.id === selectedOrderId) || null
+    : null;
+  const [fiskalFilter, setFiskalFilter] = useState("all"); // all | pending | attention
+  const [showReceiptFilters, setShowReceiptFilters] = useState(true);
+  const [allowReceiptClosing, setAllowReceiptClosing] = useState(() => {
+    try { return JSON.parse(localStorage.getItem("mv_receipt_policy_cache") || "{}").allowReceiptClosing === true; } catch { return false; }
+  });
+  const [allowStornoRequests, setAllowStornoRequests] = useState(() => {
+    try { return JSON.parse(localStorage.getItem("mv_receipt_policy_cache") || "{}").allowStornoRequests === true; } catch { return false; }
+  });
+  useEffect(() => onValue(child(fiskalSettingsRef(), "showReceiptFilters"), (snapshot) => {
+    const enabled = snapshot.val() !== false;
+    setShowReceiptFilters(enabled);
+    if (!enabled) setFiskalFilter("all");
+  }), []);
+  useEffect(() => {
+    let cache = {};
+    try { cache = JSON.parse(localStorage.getItem("mv_receipt_policy_cache") || "{}"); } catch { cache = {}; }
+    const offClosing = onValue(receiptClosingSettingRef(), (snapshot) => {
+      const enabled = snapshot.val() === true;
+      cache = { ...cache, allowReceiptClosing: enabled };
+      localStorage.setItem("mv_receipt_policy_cache", JSON.stringify(cache));
+      setAllowReceiptClosing(enabled);
+    });
+    const offStorno = onValue(child(stornoRequestSettingsRef(), "allowRequests"), (snapshot) => {
+      const enabled = snapshot.val() === true;
+      cache = { ...cache, allowStornoRequests: enabled };
+      localStorage.setItem("mv_receipt_policy_cache", JSON.stringify(cache));
+      setAllowStornoRequests(enabled);
+    });
+    return () => { offClosing(); offStorno(); };
+  }, []);
+  const [bulkChecking, setBulkChecking] = useState(false);
   const [showRequestForm, setShowRequestForm] = useState(false);
   const [requestReason, setRequestReason] = useState("");
   const [requestError, setRequestError] = useState("");
   const [requestSubmitting, setRequestSubmitting] = useState(false);
   const [toastMsg, setToastMsg] = useState("");
+  const [showPaymentPicker, setShowPaymentPicker] = useState(false);
+  const [fiskalWorking, setFiskalWorking] = useState(false);
+  const [fiskalError, setFiskalError] = useState("");
+  const [depositPrompt, setDepositPrompt] = useState(null); // { operatorUuid, paymentType }
+  const [depositAmount, setDepositAmount] = useState("0.00");
+  const [pdfPreviewUrl, setPdfPreviewUrl] = useState("");
+
+  const currentUser = (() => {
+    try { return JSON.parse(localStorage.getItem("user") || "{}"); }
+    catch { return {}; }
+  })();
+  const userRole = currentUser?.titula || currentUser?.role || "";
+  const canFiscalizeRole = userRole === "Konobar" || userRole === "Administrator";
+
+  const showToast = (msg, durationMs = 3800) => {
+    setToastMsg(msg);
+    window.setTimeout(() => setToastMsg(""), durationMs);
+  };
 
   const formatCurrentDateTime = () => {
     const now = new Date();
@@ -35,10 +108,203 @@ useEffect(() => {
   };
 
   const openOrderDetails = (order) => {
-    setSelectedOrder(order);
+    setSelectedOrderId(order?.id || null);
     setShowRequestForm(false);
     setRequestReason("");
     setRequestError("");
+    setShowPaymentPicker(false);
+    setFiskalError("");
+  };
+
+  const closePdfPreview = () => {
+    if (pdfPreviewUrl) {
+      try { URL.revokeObjectURL(pdfPreviewUrl); } catch { /* ignore */ }
+    }
+    setPdfPreviewUrl("");
+  };
+
+  const runFiscalize = async (order, paymentType) => {
+    const uid = currentUser?.uid;
+    if (!uid || !order?.id || fiskalWorking) return;
+    setFiskalWorking(true);
+    setFiskalError("");
+    setShowPaymentPicker(false);
+    try {
+      const res = await fiskalizujRacun({
+        waiterUid: uid,
+        order,
+        paymentType,
+      });
+      if (res.initialDepositRequired) {
+        setDepositAmount("0.00");
+        setDepositPrompt({ operatorUuid: res.operatorUuid, paymentType, order });
+        return;
+      }
+      if (res.firebaseSyncFailed) {
+        setFiskalError(
+          `VG eFiskal je obradio račun (invoiceId: ${res.fiscalFields?.fiskalInvoiceId || "?"}), ali upis u bazu nije uspio: ${res.firebaseSyncError}. Podaci su sačuvani lokalno i biće sinhronizovani automatski — NE izdajte račun ponovo!`
+        );
+      } else if (res.status === FISCAL_STATUS.PENDING) {
+        showToast(
+          `Račun je prihvaćen od VG (OFFLINE) i čeka JIKR od Poreske uprave.${res.efiQueueSize > 0 ? ` (u redu na VG: ${res.efiQueueSize})` : ""}`,
+          5500
+        );
+      } else if (res.status === FISCAL_STATUS.COMPLETED) {
+        showToast("Račun je uspješno fiskalizovan (JIKR potvrđen)!");
+      } else if (res.status === FISCAL_STATUS.ERROR) {
+        setFiskalError(
+          res.fiscalFields?.fiskalLastError || "VG eFiskal je vratio grešku za ovaj račun."
+        );
+      }
+      if (res.pdfUrl) {
+        setPdfPreviewUrl(res.pdfUrl);
+      }
+    } catch (err) {
+      setFiskalError(err?.message || "Greška pri fiskalizaciji.");
+    } finally {
+      setFiskalWorking(false);
+    }
+  };
+
+  const handleCheckStatus = async (order) => {
+    const uid = currentUser?.uid;
+    if (!uid || !order?.id || fiskalWorking) return;
+    setFiskalWorking(true);
+    setFiskalError("");
+    try {
+      const res = await checkPendingInvoiceStatus({ waiterUid: uid, order });
+      if (res.status === FISCAL_STATUS.COMPLETED) {
+        showToast("Fiskalizacija potvrđena — JIKR je stigao!");
+      } else if (res.status === FISCAL_STATUS.PENDING) {
+        showToast("Račun je i dalje Pending (čeka JIKR od Poreske uprave).", 4500);
+      } else {
+        setFiskalError(res.fiscalFields?.fiskalLastError || "VG eFiskal je vratio grešku.");
+      }
+    } catch (err) {
+      setFiskalError(err?.message || "Greška pri provjeri statusa.");
+    } finally {
+      setFiskalWorking(false);
+    }
+  };
+
+  const handleCheckCorrectiveStatus = async (order) => {
+    const uid = currentUser?.uid;
+    if (!uid || !order?.id || fiskalWorking) return;
+    setFiskalWorking(true);
+    setFiskalError("");
+    try {
+      const res = await checkPendingCorrectiveStatus({ waiterUid: uid, order });
+      if (res.stornoStatus === FISCAL_STORNO_STATUS.COMPLETED) {
+        showToast("Korektivni račun potvrđen — JIKR je stigao!");
+      } else if (res.stornoStatus === FISCAL_STORNO_STATUS.PENDING) {
+        showToast("Korektivni račun je i dalje Pending (čeka JIKR od Poreske uprave).", 4500);
+      } else {
+        setFiskalError(res.correctiveFields?.fiskalCorrectiveError || "VG eFiskal je vratio grešku za korektivni račun.");
+      }
+    } catch (err) {
+      setFiskalError(err?.message || "Greška pri provjeri korektivnog računa.");
+    } finally {
+      setFiskalWorking(false);
+    }
+  };
+
+  const handleReconcileUnknown = async (order) => {
+    const uid = currentUser?.uid;
+    if (!uid || !order?.id || fiskalWorking) return;
+    setFiskalWorking(true);
+    setFiskalError("");
+    try {
+      const res = await reconcileUnknownInvoice({ waiterUid: uid, order });
+      if (res.found) {
+        if (res.status === FISCAL_STATUS.COMPLETED) {
+          showToast("Račun je pronađen na VG servisu i povezan (FISKALIZOVAN) — nema duplikata!", 5000);
+        } else if (res.status === FISCAL_STATUS.PENDING) {
+          showToast("Račun je pronađen na VG servisu i povezan (ČEKA JIKR) — nema duplikata!", 5000);
+        } else {
+          showToast("Račun je pronađen i status je sinhronizovan sa VG servisom.", 4500);
+        }
+      } else {
+        setFiskalError(res.message || "Račun nije pronađen na VG servisu.");
+      }
+    } catch (err) {
+      setFiskalError(err?.message || "Greška pri provjeri na VG servisu.");
+    } finally {
+      setFiskalWorking(false);
+    }
+  };
+
+  const handleManualUnlockUnknown = async (order) => {
+    const uid = currentUser?.uid;
+    if (!uid || !order?.id || fiskalWorking) return;
+    const confirmed = window.confirm(
+      "PAŽNJA: Oslobađanje za ponovno slanje koristite SAMO ako ste ručno provjerili u VG portalu da ovaj račun NIJE izdat! U suprotnom može nastati dupli fiskalni račun. Da li želite da nastavite?"
+    );
+    if (!confirmed) return;
+    setFiskalWorking(true);
+    setFiskalError("");
+    try {
+      await resetUnknownAfterManualCheck({ waiterUid: uid, orderId: order.id });
+      showToast("Status je vraćen na „Nije fiskalizovan”.");
+    } catch (err) {
+      setFiskalError(err?.message || "Nije moguće osloboditi račun.");
+    } finally {
+      setFiskalWorking(false);
+    }
+  };
+
+  const handleCheckAllPending = async () => {
+    const uid = currentUser?.uid;
+    if (!uid || bulkChecking) return;
+    setBulkChecking(true);
+    try {
+      const entries = orders.map((order) => ({ waiterUid: uid, order }));
+      const res = await checkAllPendingInvoices(entries);
+      if (res.checked === 0 && res.flushed === 0) {
+        showToast("Nema računa na čekanju za provjeru.");
+      } else {
+        showToast(
+          `Provjereno: ${res.checked} • Fiskalizovano: ${res.completed} • Još čeka: ${res.stillPending}${res.flushed ? ` • Sinhronizovano: ${res.flushed}` : ""}${res.errors ? ` • Greške: ${res.errors}` : ""}`,
+          5500
+        );
+      }
+    } catch (err) {
+      showToast(`Greška pri provjeri: ${err?.message || "Pokušajte ponovo."}`, 4500);
+    } finally {
+      setBulkChecking(false);
+    }
+  };
+
+  const handleDepositSubmit = async () => {
+    if (!depositPrompt || fiskalWorking) return;
+    setFiskalWorking(true);
+    setFiskalError("");
+    try {
+      await registerInitialDeposit({
+        operatorUuid: depositPrompt.operatorUuid,
+        amount: parseFloat(String(depositAmount).replace(",", ".")) || 0,
+      });
+      const pending = depositPrompt;
+      setDepositPrompt(null);
+      setFiskalWorking(false);
+      await runFiscalize(pending.order, pending.paymentType);
+    } catch (err) {
+      setFiskalError(err?.message || "Greška pri prijavi depozita.");
+      setFiskalWorking(false);
+    }
+  };
+
+  const handleShowExistingPdf = async (order) => {
+    if (!order?.fiskalInvoiceId || fiskalWorking) return;
+    setFiskalWorking(true);
+    setFiskalError("");
+    try {
+      const url = await fetchInvoiceCopyPdfUrl(order.fiskalInvoiceId);
+      setPdfPreviewUrl(url);
+    } catch (err) {
+      setFiskalError(err?.message || "Greška pri preuzimanju PDF-a.");
+    } finally {
+      setFiskalWorking(false);
+    }
   };
 
   const handleRequestStorno = async () => {
@@ -80,21 +346,9 @@ useEffect(() => {
         reason: trimmed,
       });
 
-      setSelectedOrder((prev) =>
-        prev
-          ? {
-              ...prev,
-              [N.STORNO_ZATRAZENO]: true,
-              [N.STORNO_RAZLOG_ZAHTJEVA]: trimmed,
-              [N.STORNO_ZATRAZENO_OD]: waiterName,
-              [N.STORNO_VRIJEME_ZAHTJEVA]: vrijeme,
-            }
-          : null
-      );
       setShowRequestForm(false);
       setRequestReason("");
-      setToastMsg("Zahtjev za storniranje je poslat administratorima.");
-      window.setTimeout(() => setToastMsg(""), 3500);
+      showToast("Zahtjev za storniranje je poslat administratorima.");
     } catch (err) {
       setRequestError(`Greška prilikom slanja zahtjeva: ${err?.message || "Pokušajte ponovo."}`);
     } finally {
@@ -213,8 +467,28 @@ useEffect(() => {
 
   }, []);
 
+  const isOrderPendingAny = (o) =>
+    (!o.obrisano && resolveFiscalStatus(o) === FISCAL_STATUS.PENDING && Number(o.fiskalInvoiceId || 0) > 0) ||
+    (resolveFiscalStornoStatus(o) === FISCAL_STORNO_STATUS.PENDING && Number(o.fiskalCorrectiveInvoiceId || 0) > 0);
+  const isOrderAttentionAny = (o) =>
+    (!o.obrisano && needsAttention(o)) ||
+    resolveFiscalStornoStatus(o) === FISCAL_STORNO_STATUS.PENDING ||
+    resolveFiscalStornoStatus(o) === FISCAL_STORNO_STATUS.ERROR ||
+    resolveFiscalStornoStatus(o) === FISCAL_STORNO_STATUS.UNKNOWN ||
+    resolveFiscalStornoStatus(o) === FISCAL_STORNO_STATUS.IN_PROGRESS;
+
+  const pendingCount = orders.filter(isOrderPendingAny).length;
+  const attentionCount = orders.filter(isOrderAttentionAny).length;
+
+  const filteredOrders = orders.filter((order) => {
+    if (!showReceiptFilters) return true;
+    if (fiskalFilter === "pending") return isOrderPendingAny(order);
+    if (fiskalFilter === "attention") return isOrderAttentionAny(order);
+    return true;
+  });
+
   const orderGroups = [];
-  orders.forEach((order) => {
+  filteredOrders.forEach((order) => {
     const timestamp = parseCompletedTime(order.status);
     const date = new Date(timestamp);
     const dateKey = Number.isNaN(date.getTime()) || timestamp <= 0
@@ -233,7 +507,10 @@ useEffect(() => {
   });
 
   useEffect(() => {
-    const handleOnline = () => setIsOffline(false);
+    const handleOnline = () => {
+      setIsOffline(false);
+      void flushUnsyncedLocalRecords();
+    };
     const handleOffline = () => setIsOffline(true);
 
     window.addEventListener("online", handleOnline);
@@ -244,6 +521,34 @@ useEffect(() => {
       window.removeEventListener("offline", handleOffline);
     };
   }, []);
+
+  // Automatically flush unsynced VG responses and poll Pending invoices when online.
+  useEffect(() => {
+    const uid = currentUser?.uid;
+    if (!uid || isOffline) return;
+
+    const runAutoSync = () => {
+      if (document.visibilityState === "hidden" || !navigator.onLine) return;
+      void flushUnsyncedLocalRecords();
+      const pending = orders.filter(
+        (o) =>
+          (!o.obrisano && resolveFiscalStatus(o) === FISCAL_STATUS.PENDING && Number(o.fiskalInvoiceId || 0) > 0) ||
+          (resolveFiscalStornoStatus(o) === FISCAL_STORNO_STATUS.PENDING && Number(o.fiskalCorrectiveInvoiceId || 0) > 0)
+      );
+      if (pending.length > 0) {
+        void checkAllPendingInvoices(pending.map((order) => ({ waiterUid: uid, order })));
+      }
+    };
+
+    const timer = window.setInterval(runAutoSync, 60000);
+    window.addEventListener("visibilitychange", runAutoSync);
+    window.addEventListener("online", runAutoSync);
+    return () => {
+      window.clearInterval(timer);
+      window.removeEventListener("visibilitychange", runAutoSync);
+      window.removeEventListener("online", runAutoSync);
+    };
+  }, [currentUser?.uid, isOffline, orders]);
 
 if (loading) {
   return (
@@ -369,6 +674,55 @@ if (loading) {
         </div>
       </div>
 
+      {showReceiptFilters && <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center", marginBottom: 10 }}>
+        {[
+          { key: "all", label: `Svi (${orders.length})` },
+          { key: "pending", label: `Čeka JIKR (${pendingCount})` },
+          { key: "attention", label: `Greška / Provjera (${attentionCount})` },
+        ].map((chip) => {
+          const active = fiskalFilter === chip.key;
+          return (
+            <button
+              key={chip.key}
+              type="button"
+              onClick={() => setFiskalFilter(chip.key)}
+              style={{
+                padding: "7px 12px",
+                borderRadius: 999,
+                border: active ? "1.5px solid #176b55" : "1px solid #cbd5e1",
+                background: active ? "#176b55" : "white",
+                color: active ? "white" : "#334155",
+                fontSize: 12,
+                fontWeight: 800,
+                cursor: "pointer",
+              }}
+            >
+              {chip.label}
+            </button>
+          );
+        })}
+        {pendingCount > 0 && (
+          <button
+            type="button"
+            disabled={bulkChecking || isOffline}
+            onClick={() => void handleCheckAllPending()}
+            style={{
+              marginLeft: "auto",
+              padding: "7px 12px",
+              borderRadius: 999,
+              border: "1px solid #F59E0B",
+              background: "#FEF3C7",
+              color: "#92400E",
+              fontSize: 12,
+              fontWeight: 800,
+              cursor: bulkChecking ? "wait" : "pointer",
+            }}
+          >
+            {bulkChecking ? "Provjeravam…" : `Provjeri sve na čekanju (${pendingCount})`}
+          </button>
+        )}
+      </div>}
+
       <div style={{
         flex: 1,
         overflowY: "auto",
@@ -377,6 +731,12 @@ if (loading) {
         gap: 22,
         padding: "2px 3px 24px"
       }}>
+
+        {orderGroups.length === 0 && (
+          <div style={{ background: "white", padding: 18, borderRadius: 14, color: "#64748b", textAlign: "center", fontSize: 14 }}>
+            Nema računa za izabrani filter.
+          </div>
+        )}
 
         {orderGroups.map((group) => (
           <section key={group.key} style={{ display: "flex", flexDirection: "column", gap: 10 }}>
@@ -388,6 +748,11 @@ if (loading) {
               {group.orders.map(order => {
                 const isStorniran = order.obrisano === true;
                 const isStornoRequested = !isStorniran && order[N.STORNO_ZATRAZENO] === true;
+                const fStatus = resolveFiscalStatus(order);
+                const fMeta = fiscalStatusMeta(fStatus);
+                const fsStatus = resolveFiscalStornoStatus(order);
+                const fsMeta = fiscalStornoMeta(fsStatus);
+                const showFiscalBadge = fStatus !== FISCAL_STATUS.NONE;
                 return (
           <div
             key={order.id}
@@ -426,6 +791,39 @@ if (loading) {
                 letterSpacing: ".08em",
               }}>
                 STORNIRANJE ZATRAŽENO
+              </div>
+            )}
+            {showFiscalBadge && (
+              <div style={{
+                display: "inline-block",
+                marginBottom: 8,
+                marginLeft: isStornoRequested ? 6 : 0,
+                padding: "4px 10px",
+                borderRadius: 999,
+                background: fMeta.bg,
+                border: `1px solid ${fMeta.border}`,
+                color: fMeta.color,
+                fontWeight: 800,
+                fontSize: 11,
+              }}>
+                {fStatus === FISCAL_STATUS.COMPLETED ? "✓ " : fStatus === FISCAL_STATUS.PENDING ? "⏳ " : fStatus === FISCAL_STATUS.ERROR || fStatus === FISCAL_STATUS.UNKNOWN ? "⚠ " : ""}
+                {fMeta.label}{order.fiskalInvoiceNumber ? ` • ${order.fiskalInvoiceNumber}` : order.fiskalInvoiceId > 0 ? ` • #${order.fiskalInvoiceId}` : ""}
+              </div>
+            )}
+            {fsMeta && (
+              <div style={{
+                display: "inline-block",
+                marginBottom: 8,
+                marginLeft: 6,
+                padding: "4px 10px",
+                borderRadius: 999,
+                background: fsMeta.bg,
+                border: `1px solid ${fsMeta.border}`,
+                color: fsMeta.color,
+                fontWeight: 800,
+                fontSize: 11,
+              }}>
+                {fsMeta.label}{order.fiskalCorrectiveInvoiceNumber ? ` • ${order.fiskalCorrectiveInvoiceNumber}` : ""}
               </div>
             )}
             <div style={{ display: "flex", alignItems: "flex-start", justifyContent: "space-between", gap: 8, marginBottom: 6 }}>
@@ -515,7 +913,7 @@ if (loading) {
           alignItems: "flex-end",
           padding: "12px 12px 0"
         }}
-        onClick={() => setSelectedOrder(null)}
+        onClick={() => setSelectedOrderId(null)}
         >
           <div
             onClick={(e) => e.stopPropagation()}
@@ -613,7 +1011,184 @@ if (loading) {
               {formatCurrency(selectedOrder.totalPrice)}
             </div>
 
-            {!selectedOrder.obrisano && selectedOrder[N.STORNO_ZATRAZENO] !== true && (
+            {(() => {
+              const sStatus = resolveFiscalStatus(selectedOrder);
+              const sMeta = fiscalStatusMeta(sStatus);
+              const ssStatus = resolveFiscalStornoStatus(selectedOrder);
+              const ssMeta = fiscalStornoMeta(ssStatus);
+              const hasInvoiceId = Number(selectedOrder.fiskalInvoiceId || 0) > 0;
+              const canIssue =
+                !selectedOrder.obrisano &&
+                allowReceiptClosing &&
+                (sStatus === FISCAL_STATUS.NONE || sStatus === FISCAL_STATUS.ERROR) &&
+                !hasInvoiceId;
+
+              return (
+                <>
+                  {(sStatus !== FISCAL_STATUS.NONE || ssMeta) && (
+                    <div
+                      style={{
+                        marginTop: 14,
+                        padding: 12,
+                        borderRadius: 12,
+                        background: sMeta.bg,
+                        border: `1px solid ${sMeta.border}`,
+                      }}
+                    >
+                      <div style={{ color: sMeta.color, fontWeight: 800, fontSize: 12 }}>
+                        {sStatus === FISCAL_STATUS.COMPLETED ? "✓ " : sStatus === FISCAL_STATUS.PENDING ? "⏳ " : sStatus === FISCAL_STATUS.ERROR || sStatus === FISCAL_STATUS.UNKNOWN ? "⚠ " : ""}
+                        {sMeta.label}
+                      </div>
+                      {selectedOrder.fiskalInvoiceNumber && (
+                        <div style={{ fontSize: 12, color: "#173c32", marginTop: 4 }}>
+                          Broj računa: {selectedOrder.fiskalInvoiceNumber}
+                        </div>
+                      )}
+                      {hasInvoiceId && (
+                        <div style={{ fontSize: 11, color: "#36584b", marginTop: 2 }}>
+                          VG invoiceId: {selectedOrder.fiskalInvoiceId}
+                          {selectedOrder.fiskalRegistrationStatus ? ` • Status: ${selectedOrder.fiskalRegistrationStatus}` : ""}
+                        </div>
+                      )}
+                      {selectedOrder.fiskalIic && (
+                        <div style={{ fontSize: 11, color: "#36584b", marginTop: 2, overflowWrap: "anywhere" }}>
+                          IKOF: {selectedOrder.fiskalIic}
+                        </div>
+                      )}
+                      {selectedOrder.fiskalFic ? (
+                        <div style={{ fontSize: 11, color: "#36584b", marginTop: 2, overflowWrap: "anywhere" }}>
+                          JIKR: {selectedOrder.fiskalFic}
+                        </div>
+                      ) : (
+                        sStatus === FISCAL_STATUS.PENDING && (
+                          <div style={{ fontSize: 11, color: "#92400E", marginTop: 4, fontWeight: 700 }}>
+                            JIKR još nije stigao od Poreske uprave (offline račun).
+                          </div>
+                        )
+                      )}
+                      {selectedOrder.fiskalLastError && sStatus !== FISCAL_STATUS.COMPLETED && (
+                        <div style={{ fontSize: 11, color: "#991B1B", marginTop: 4, fontWeight: 700 }}>
+                          {selectedOrder.fiskalLastError}
+                        </div>
+                      )}
+                      {selectedOrder.fiskalLastCheckAt > 0 && (
+                        <div style={{ fontSize: 10, color: "#475569", marginTop: 4 }}>
+                          Zadnja provjera: {new Date(selectedOrder.fiskalLastCheckAt).toLocaleString()}
+                        </div>
+                      )}
+
+                      {sStatus === FISCAL_STATUS.PENDING && hasInvoiceId && (
+                        <button
+                          type="button"
+                          disabled={fiskalWorking || isOffline}
+                          onClick={() => void handleCheckStatus(selectedOrder)}
+                          style={{ marginTop: 10, width: "100%", padding: "11px 14px", borderRadius: 10, border: 0, background: "#D97706", color: "white", fontWeight: 800, fontSize: 14, cursor: fiskalWorking ? "wait" : "pointer" }}
+                        >
+                          {fiskalWorking ? "Provjeravam…" : "Provjeri status (JIKR)"}
+                        </button>
+                      )}
+
+                      {sStatus === FISCAL_STATUS.UNKNOWN && canFiscalizeRole && (
+                        <div style={{ display: "grid", gap: 8, marginTop: 10 }}>
+                          <button
+                            type="button"
+                            disabled={fiskalWorking || isOffline}
+                            onClick={() => void handleReconcileUnknown(selectedOrder)}
+                            style={{ width: "100%", padding: "11px 14px", borderRadius: 10, border: 0, background: "#B91C1C", color: "white", fontWeight: 800, fontSize: 14, cursor: fiskalWorking ? "wait" : "pointer" }}
+                          >
+                            {fiskalWorking ? "Provjeravam na VG…" : "Provjeri s VG (bez duplikata)"}
+                          </button>
+                          <button
+                            type="button"
+                            disabled={fiskalWorking}
+                            onClick={() => void handleManualUnlockUnknown(selectedOrder)}
+                            style={{ width: "100%", padding: "9px 14px", borderRadius: 10, border: "1px solid #991B1B", background: "white", color: "#991B1B", fontWeight: 700, fontSize: 12, cursor: "pointer" }}
+                          >
+                            Potvrđeno u VG da NIJE izdat — oslobodi za novo slanje
+                          </button>
+                        </div>
+                      )}
+
+                      {hasInvoiceId && (sStatus === FISCAL_STATUS.COMPLETED || sStatus === FISCAL_STATUS.PENDING) && (
+                        <button
+                          type="button"
+                          disabled={fiskalWorking}
+                          onClick={() => void handleShowExistingPdf(selectedOrder)}
+                          style={{ marginTop: 10, width: "100%", padding: "11px 14px", borderRadius: 10, border: 0, background: "#176b55", color: "white", fontWeight: 800, fontSize: 14, cursor: fiskalWorking ? "wait" : "pointer" }}
+                        >
+                          {fiskalWorking ? "Preuzimanje PDF-a…" : "Prikaži fiskalni PDF"}
+                        </button>
+                      )}
+
+                      {ssMeta && (
+                        <div style={{ marginTop: 10, padding: "8px 10px", borderRadius: 8, background: ssMeta.bg, border: `1px solid ${ssMeta.border}`, fontSize: 11, color: ssMeta.color, fontWeight: 800 }}>
+                          <div>
+                            {ssMeta.label}
+                            {selectedOrder.fiskalCorrectiveInvoiceNumber ? ` • ${selectedOrder.fiskalCorrectiveInvoiceNumber}` : ""}
+                            {selectedOrder.fiskalCorrectiveFic ? ` • JIKR: ${selectedOrder.fiskalCorrectiveFic}` : ""}
+                          </div>
+                          {ssStatus === FISCAL_STORNO_STATUS.PENDING && Number(selectedOrder.fiskalCorrectiveInvoiceId || 0) > 0 && (
+                            <button
+                              type="button"
+                              disabled={fiskalWorking || isOffline}
+                              onClick={() => void handleCheckCorrectiveStatus(selectedOrder)}
+                              style={{ marginTop: 8, width: "100%", padding: "9px 12px", borderRadius: 8, border: 0, background: "#D97706", color: "white", fontWeight: 800, fontSize: 12, cursor: fiskalWorking ? "wait" : "pointer" }}
+                            >
+                              {fiskalWorking ? "Provjeravam…" : "Provjeri korektivni JIKR"}
+                            </button>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  )}
+
+                  {canIssue && (
+                    <div style={{ marginTop: 14 }}>
+                      {!showPaymentPicker ? (
+                        <button
+                          type="button"
+                          disabled={fiskalWorking || isOffline}
+                          onClick={() => { setShowPaymentPicker(true); setFiskalError(""); }}
+                          style={{ width: "100%", padding: "12px 16px", borderRadius: 12, border: 0, background: isOffline ? "#94a3b8" : "#176b55", color: "white", fontWeight: 800, fontSize: 15, cursor: fiskalWorking ? "wait" : "pointer" }}
+                        >
+                          {fiskalWorking ? "Fiskalizacija u toku…" : isOffline ? "Nema veze sa VG servisom" : sStatus === FISCAL_STATUS.ERROR ? "Pokušaj ponovo (Zaključi račun)" : "Zaključi račun"}
+                        </button>
+                      ) : (
+                        <div style={{ padding: 12, borderRadius: 12, background: "#eef6f2", border: "1px solid #b9d8ca" }}>
+                          <div style={{ fontSize: 13, fontWeight: 800, color: "#173c32", marginBottom: 8 }}>Izaberite način plaćanja:</div>
+                          <div style={{ display: "flex", gap: 8 }}>
+                            <button
+                              type="button"
+                              disabled={fiskalWorking}
+                              onClick={() => void runFiscalize(selectedOrder, "BankNote")}
+                              style={{ flex: 1, padding: "11px 0", borderRadius: 10, border: 0, background: "#176b55", color: "white", fontWeight: 800, fontSize: 14, cursor: "pointer" }}
+                            >
+                              Gotovina
+                            </button>
+                            <button
+                              type="button"
+                              disabled={fiskalWorking}
+                              onClick={() => void runFiscalize(selectedOrder, "Card")}
+                              style={{ flex: 1, padding: "11px 0", borderRadius: 10, border: 0, background: "#1686B6", color: "white", fontWeight: 800, fontSize: 14, cursor: "pointer" }}
+                            >
+                              Kartica
+                            </button>
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </>
+              );
+            })()}
+
+            {fiskalError && (
+              <div role="alert" style={{ marginTop: 10, padding: "10px 12px", borderRadius: 10, background: "#fff0ef", border: "1px solid #ffcdd2", color: "#b71c1c", fontSize: 13, fontWeight: 700 }}>
+                {fiskalError}
+              </div>
+            )}
+
+            {allowStornoRequests && !selectedOrder.obrisano && selectedOrder[N.STORNO_ZATRAZENO] !== true && (
               <div style={{ marginTop: 16, borderTop: "1px solid #e2eae6", paddingTop: 14 }}>
                 {!showRequestForm ? (
                   <button
@@ -639,6 +1214,11 @@ if (loading) {
                   </button>
                 ) : (
                   <div style={{ background: "#FFFBEB", border: "1.5px solid #F59E0B", borderRadius: 12, padding: 14 }}>
+                    {isReceiptFiscalizedOrPending(selectedOrder) && (
+                      <div style={{ marginBottom: 8, padding: "7px 10px", borderRadius: 8, background: "#FEF3C7", border: "1px solid #F59E0B", color: "#92400E", fontSize: 12, fontWeight: 700 }}>
+                        Napomena: ovaj račun je fiskalizovan — administrator će izvršiti i fiskalni storno (korektivni račun).
+                      </div>
+                    )}
                     <label style={{ display: "block", fontSize: 13, fontWeight: 800, color: "#92400E", marginBottom: 6 }}>
                       Razlog storniranja *
                     </label>
@@ -713,6 +1293,44 @@ if (loading) {
               </div>
             )}
 
+          </div>
+        </div>
+      )}
+
+      {depositPrompt && (
+        <div style={{ position: "fixed", inset: 0, zIndex: 1400, background: "rgba(0,0,0,0.65)", display: "flex", alignItems: "center", justifyContent: "center", padding: 16 }}>
+          <div style={{ background: "white", borderRadius: 18, padding: 20, width: "100%", maxWidth: 420, boxShadow: "0 20px 60px rgba(0,0,0,0.35)" }}>
+            <h3 style={{ margin: "0 0 8px", color: "#173c32" }}>Inicijalni depozit</h3>
+            <p style={{ margin: "0 0 12px", fontSize: 13, color: "#52665e", lineHeight: 1.45 }}>
+              VG eFiskal zahtijeva unos početnog depozita za današnji dan (npr. 0.00):
+            </p>
+            <input
+              type="text"
+              inputMode="decimal"
+              value={depositAmount}
+              disabled={fiskalWorking}
+              onChange={(e) => setDepositAmount(e.target.value)}
+              style={{ width: "100%", boxSizing: "border-box", padding: "10px 12px", borderRadius: 10, border: "1px solid #cfe0d8", fontSize: 15 }}
+            />
+            <div style={{ display: "flex", gap: 8, marginTop: 14 }}>
+              <button type="button" disabled={fiskalWorking} onClick={() => setDepositPrompt(null)} style={{ flex: 1, padding: "10px 0", borderRadius: 10, border: "1px solid #d6dde2", background: "white", fontWeight: 700, cursor: "pointer" }}>Odustani</button>
+              <button type="button" disabled={fiskalWorking} onClick={() => void handleDepositSubmit()} style={{ flex: 1, padding: "10px 0", borderRadius: 10, border: 0, background: "#176b55", color: "white", fontWeight: 800, cursor: "pointer" }}>{fiskalWorking ? "Slanje…" : "Potvrdi"}</button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {pdfPreviewUrl && (
+        <div onClick={closePdfPreview} style={{ position: "fixed", inset: 0, zIndex: 1500, background: "rgba(0,0,0,0.75)", display: "flex", alignItems: "center", justifyContent: "center", padding: 14 }}>
+          <div onClick={(e) => e.stopPropagation()} style={{ background: "white", borderRadius: 16, width: "100%", maxWidth: 520, height: "86dvh", display: "flex", flexDirection: "column", overflow: "hidden", boxShadow: "0 24px 70px rgba(0,0,0,0.45)" }}>
+            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", padding: "12px 16px", borderBottom: "1px solid #e2eae6" }}>
+              <strong style={{ color: "#173c32", fontSize: 15 }}>Fiskalni račun (PDF)</strong>
+              <div style={{ display: "flex", gap: 8 }}>
+                <a href={pdfPreviewUrl} download="fiskalni-racun.pdf" style={{ padding: "6px 12px", borderRadius: 8, background: "#176b55", color: "white", textDecoration: "none", fontSize: 13, fontWeight: 700 }}>Preuzmi</a>
+                <button type="button" onClick={closePdfPreview} style={{ padding: "6px 12px", borderRadius: 8, border: "1px solid #d6dde2", background: "white", fontWeight: 700, cursor: "pointer" }}>Zatvori</button>
+              </div>
+            </div>
+            <iframe title="Fiskalni račun PDF" src={pdfPreviewUrl} style={{ flex: 1, width: "100%", border: 0 }} />
           </div>
         </div>
       )}

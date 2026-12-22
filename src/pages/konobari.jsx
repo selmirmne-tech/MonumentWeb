@@ -2,7 +2,7 @@ import { useEffect, useMemo, useState, useCallback, useRef } from "react";
 import { useNavigate, useSearchParams } from "react-router-dom";
 import { isFirstShift } from "../utils/smjenaManager";
 import { useCurrency } from "../contexts/CurrencyContext";
-import { onValue, get, update, runTransaction } from "firebase/database";
+import { onValue, get, update, runTransaction, child } from "firebase/database";
 import {
   completeOrdersRestoran,
   completeOrderRef,
@@ -13,8 +13,29 @@ import {
   mjeseciRestoran,
   menuDrinkItem,
   menuDrinkStockPath,
+  obracunRestoran,
 } from "../firebase/refs";
 import * as N from "../firebase/nodes";
+import { sendStornoApprovedPush } from "../utils/kitchenNotifications";
+import {
+  checkAllPendingInvoices,
+  checkPendingCorrectiveStatus,
+  checkPendingInvoiceStatus,
+  executeFiscalStorno,
+  flushUnsyncedLocalRecords,
+  reconcileUnknownInvoice,
+  reconcileUnknownStorno,
+} from "../utils/fiskalService";
+import {
+  FISCAL_STATUS,
+  FISCAL_STORNO_STATUS,
+  fiscalStatusMeta,
+  fiscalStornoMeta,
+  isReceiptFiscalizedOrPending,
+  needsAttention,
+  resolveFiscalStatus,
+  resolveFiscalStornoStatus,
+} from "../utils/fiskalState";
 
 const parsePrice = (value) => {
   const cleaned = String(value ?? "0").replace(",", ".").replace(/[^0-9.-]/g, "");
@@ -80,19 +101,29 @@ export default function Konobari() {
   const [stornoStage, setStornoStage] = useState("");
   const [stornoSuccess, setStornoSuccess] = useState(false);
   const [stornoAlertMsg, setStornoAlertMsg] = useState("");
+  const [fiskalFilter, setFiskalFilter] = useState("all"); // all | pending | attention
+  const [fiskalActionOrderId, setFiskalActionOrderId] = useState("");
+  const [bulkChecking, setBulkChecking] = useState(false);
 
   const user = JSON.parse(localStorage.getItem("user") || "{}");
   const isAdmin = (user?.titula || user?.role) === "Administrator";
 
   useEffect(() => {
     window.scrollTo(0, 0);
-    return onValue(completeOrdersRestoran(), (snapshot) => {
+    void flushUnsyncedLocalRecords();
+    const handleOnline = () => { void flushUnsyncedLocalRecords(); };
+    window.addEventListener("online", handleOnline);
+    const unsub = onValue(completeOrdersRestoran(), (snapshot) => {
       setCompletedOrders(snapshot.val() || {});
       setLoading(false);
     }, (firebaseError) => {
       setError(firebaseError.message);
       setLoading(false);
     });
+    return () => {
+      window.removeEventListener("online", handleOnline);
+      unsub();
+    };
   }, []);
 
   // Prevent user from accidentally closing/reloading page during storno
@@ -178,9 +209,40 @@ export default function Konobari() {
   }, [completedOrders]);
 
   const total = earnings.reduce((sum, w) => sum + w.total, 0);
+  const isOrderPendingAny = (o) =>
+    (!o.obrisano && resolveFiscalStatus(o) === FISCAL_STATUS.PENDING && Number(o.fiskalInvoiceId || 0) > 0) ||
+    (resolveFiscalStornoStatus(o) === FISCAL_STORNO_STATUS.PENDING && Number(o.fiskalCorrectiveInvoiceId || 0) > 0);
+  const isOrderAttentionAny = (o) => {
+    const sst = resolveFiscalStornoStatus(o);
+    return (
+      (!o.obrisano && needsAttention(o)) ||
+      sst === FISCAL_STORNO_STATUS.PENDING ||
+      sst === FISCAL_STORNO_STATUS.ERROR ||
+      sst === FISCAL_STORNO_STATUS.UNKNOWN ||
+      sst === FISCAL_STORNO_STATUS.IN_PROGRESS
+    );
+  };
+
+  const waiterPendingCount = useMemo(
+    () => waiterReceipts.filter(isOrderPendingAny).length,
+    [waiterReceipts]
+  );
+  const waiterAttentionCount = useMemo(
+    () => waiterReceipts.filter(isOrderAttentionAny).length,
+    [waiterReceipts]
+  );
+  const filteredWaiterReceipts = useMemo(() => {
+    if (fiskalFilter === "pending") {
+      return waiterReceipts.filter(isOrderPendingAny);
+    }
+    if (fiskalFilter === "attention") {
+      return waiterReceipts.filter(isOrderAttentionAny);
+    }
+    return waiterReceipts;
+  }, [waiterReceipts, fiskalFilter]);
   const waiterReceiptGroups = useMemo(() => {
     const groups = [];
-    waiterReceipts.forEach((order) => {
+    filteredWaiterReceipts.forEach((order) => {
       const date = parseStatusDate(order.status);
       const key = date ? `${date.getFullYear()}-${date.getMonth()}-${date.getDate()}` : "unknown-date";
       let group = groups[groups.length - 1];
@@ -191,7 +253,7 @@ export default function Konobari() {
       group.orders.push(order);
     });
     return groups;
-  }, [waiterReceipts]);
+  }, [filteredWaiterReceipts]);
 
   // Selected waiter is encoded in the URL so receipts can be refreshed directly.
   const selectedWaiter = useMemo(() => {
@@ -228,6 +290,34 @@ export default function Konobari() {
     });
     setWaiterReceipts(list);
   }, [completedOrders, selectedWaiter]);
+
+  // Automatically poll pending regular & corrective invoices while admin views a waiter's receipts
+  useEffect(() => {
+    const uid = selectedWaiter?.userId;
+    if (!uid) return;
+
+    const runAutoSync = () => {
+      if (document.visibilityState === "hidden" || !navigator.onLine) return;
+      void flushUnsyncedLocalRecords();
+      const pending = waiterReceipts.filter(
+        (o) =>
+          (!o.obrisano && resolveFiscalStatus(o) === FISCAL_STATUS.PENDING && Number(o.fiskalInvoiceId || 0) > 0) ||
+          (resolveFiscalStornoStatus(o) === FISCAL_STORNO_STATUS.PENDING && Number(o.fiskalCorrectiveInvoiceId || 0) > 0)
+      );
+      if (pending.length > 0) {
+        void checkAllPendingInvoices(pending.map((order) => ({ waiterUid: uid, order: { id: order.orderId, ...order } })));
+      }
+    };
+
+    const timer = window.setInterval(runAutoSync, 60000);
+    window.addEventListener("visibilitychange", runAutoSync);
+    window.addEventListener("online", runAutoSync);
+    return () => {
+      window.clearInterval(timer);
+      window.removeEventListener("visibilitychange", runAutoSync);
+      window.removeEventListener("online", runAutoSync);
+    };
+  }, [selectedWaiter?.userId, waiterReceipts]);
 
   // If opened from FCM notification with orderId or stornoRequest without waiter param, locate the waiter
   useEffect(() => {
@@ -326,9 +416,31 @@ export default function Konobari() {
     const token = `LOCK:STORNO:${orderId}:WEB:${globalThis.crypto?.randomUUID?.() || `${Date.now()}-${Math.random()}`}`;
     let lockAttempted = false;
     let lockReleasedByCommit = false;
-    let stage = "Preuzimanje locka";
+    let stage = "Provjera računa";
+    let correctiveFieldsToCommit = null;
 
     try {
+      // ── 0. Fiscal storno FIRST (outside GlobalLock so we never hold the cash register lock during HTTP) ──
+      const preSnap = await withTimeout(get(orderRef), 12000, stage);
+      if (!preSnap.exists()) {
+        localStorage.removeItem("pending_storno_web");
+        throw new Error("Račun više ne postoji u bazi.");
+      }
+      if (preSnap.child("obrisano").val() === true) {
+        localStorage.removeItem("pending_storno_web");
+        throw new Error("Ovaj račun je već storniran.");
+      }
+      const preData = { id: orderId, orderId, ...preSnap.val() };
+      if (isReceiptFiscalizedOrPending(preData) || resolveFiscalStatus(preData) === FISCAL_STATUS.UNKNOWN || resolveFiscalStatus(preData) === FISCAL_STATUS.IN_PROGRESS) {
+        stage = "Fiskalni storno (VG eFiskal)";
+        setStornoStage("Izdavanje korektivnog računa na VG eFiskal…");
+        const fsRes = await executeFiscalStorno({ waiterUid: userId, order: preData });
+        if (fsRes?.correctiveFields) {
+          correctiveFieldsToCommit = fsRes.correctiveFields;
+        }
+      }
+
+      stage = "Preuzimanje locka";
       lockAttempted = true;
       let acquired = false;
 
@@ -447,6 +559,11 @@ export default function Konobari() {
         [`${N.COMPLETE_ORDERS_RESTORAN}/${userId}/${orderId}/${N.STORNO_ZATRAZENO_OD}`]: null,
         [`${N.COMPLETE_ORDERS_RESTORAN}/${userId}/${orderId}/${N.STORNO_VRIJEME_ZAHTJEVA}`]: null,
       };
+      if (correctiveFieldsToCommit && typeof correctiveFieldsToCommit === "object") {
+        Object.entries(correctiveFieldsToCommit).forEach(([k, v]) => {
+          updates[`${N.COMPLETE_ORDERS_RESTORAN}/${userId}/${orderId}/${k}`] = v;
+        });
+      }
       if (returnStock) {
         stockSnapshots.forEach(([menuItemId, itemSnapshot]) => {
           if (!itemSnapshot.exists()) return;
@@ -493,6 +610,9 @@ export default function Konobari() {
       setStornoStage("Upis storna i oslobađanje kase…");
       await withTimeout(update(rootRestoran(), updates), 20000, stage);
       lockReleasedByCommit = true;
+      if (freshReceipt.child(N.STORNO_ZATRAZENO).val() === true) {
+        void sendStornoApprovedPush({ userId, orderId, adminName });
+      }
 
       // Succeeded! Clean up persistence
       localStorage.removeItem("pending_storno_web");
@@ -526,6 +646,101 @@ export default function Konobari() {
           console.error("Ne mogu osloboditi lock", e);
         }
       }
+    }
+  };
+
+  const showStornoAlert = (msg, durationMs = 5500) => {
+    setStornoAlertMsg(msg);
+    window.setTimeout(() => setStornoAlertMsg(""), durationMs);
+  };
+
+  const handleCheckFiscalStatus = async (order) => {
+    const uid = selectedWaiter?.userId;
+    if (!uid || !order?.orderId || fiskalActionOrderId) return;
+    setFiskalActionOrderId(order.orderId);
+    try {
+      const res = await checkPendingInvoiceStatus({ waiterUid: uid, order: { id: order.orderId, ...order } });
+      if (res.status === FISCAL_STATUS.COMPLETED) {
+        showStornoAlert("Fiskalizacija potvrđena — JIKR je stigao!");
+      } else if (res.status === FISCAL_STATUS.PENDING) {
+        showStornoAlert("Račun je i dalje Pending (čeka JIKR od Poreske uprave).");
+      } else {
+        showStornoAlert(res.fiscalFields?.fiskalLastError || "VG eFiskal je vratio grešku.");
+      }
+    } catch (err) {
+      showStornoAlert(`Greška pri provjeri statusa: ${err?.message || "Pokušajte ponovo."}`);
+    } finally {
+      setFiskalActionOrderId("");
+    }
+  };
+
+  const handleCheckCorrectiveStatus = async (order) => {
+    const uid = selectedWaiter?.userId;
+    if (!uid || !order?.orderId || fiskalActionOrderId) return;
+    setFiskalActionOrderId(order.orderId);
+    try {
+      const res = await checkPendingCorrectiveStatus({ waiterUid: uid, order: { id: order.orderId, ...order } });
+      if (res.stornoStatus === FISCAL_STORNO_STATUS.COMPLETED) {
+        showStornoAlert("Korektivni račun potvrđen — JIKR je stigao!");
+      } else if (res.stornoStatus === FISCAL_STORNO_STATUS.PENDING) {
+        showStornoAlert("Korektivni račun je i dalje Pending (čeka JIKR od Poreske uprave).");
+      } else {
+        showStornoAlert(res.correctiveFields?.fiskalCorrectiveError || "VG eFiskal je vratio grešku za korektivni račun.");
+      }
+    } catch (err) {
+      showStornoAlert(`Greška pri provjeri korektivnog računa: ${err?.message || "Pokušajte ponovo."}`);
+    } finally {
+      setFiskalActionOrderId("");
+    }
+  };
+
+  const handleReconcileFiscal = async (order) => {
+    const uid = selectedWaiter?.userId;
+    if (!uid || !order?.orderId || fiskalActionOrderId) return;
+    setFiskalActionOrderId(order.orderId);
+    try {
+      const res = await reconcileUnknownInvoice({ waiterUid: uid, order: { id: order.orderId, ...order } });
+      showStornoAlert(res.found ? `Račun pronađen i povezan (${res.status}) — nema duplikata!` : (res.message || "Račun nije pronađen."));
+    } catch (err) {
+      showStornoAlert(`Greška pri provjeri: ${err?.message || "Pokušajte ponovo."}`);
+    } finally {
+      setFiskalActionOrderId("");
+    }
+  };
+
+  const handleReconcileFiscalStorno = async (order) => {
+    const uid = selectedWaiter?.userId;
+    if (!uid || !order?.orderId || fiskalActionOrderId) return;
+    setFiskalActionOrderId(order.orderId);
+    try {
+      const res = await reconcileUnknownStorno({ waiterUid: uid, order: { id: order.orderId, ...order } });
+      showStornoAlert(
+        res.canceled
+          ? "VG potvrđuje da je račun storniran! Sada možete ponoviti „Storniraj” da se ažurira i baza bez duplog korektivnog računa."
+          : (res.message || "Račun nije označen kao storniran na VG."),
+        7500
+      );
+    } catch (err) {
+      showStornoAlert(`Greška pri provjeri storna: ${err?.message || "Pokušajte ponovo."}`);
+    } finally {
+      setFiskalActionOrderId("");
+    }
+  };
+
+  const handleBulkCheckWaiter = async () => {
+    const uid = selectedWaiter?.userId;
+    if (!uid || bulkChecking) return;
+    setBulkChecking(true);
+    try {
+      const entries = waiterReceipts.map((order) => ({ waiterUid: uid, order: { id: order.orderId, ...order } }));
+      const res = await checkAllPendingInvoices(entries);
+      showStornoAlert(
+        `Provjereno: ${res.checked} • Fiskalizovano: ${res.completed} • Još čeka: ${res.stillPending}${res.flushed ? ` • Sinhronizovano: ${res.flushed}` : ""}${res.errors ? ` • Greške: ${res.errors}` : ""}`
+      );
+    } catch (err) {
+      showStornoAlert(`Greška pri provjeri: ${err?.message || "Pokušajte ponovo."}`);
+    } finally {
+      setBulkChecking(false);
     }
   };
 
@@ -584,6 +799,55 @@ export default function Konobari() {
             <div style={{ fontSize: 12, opacity: 0.8, letterSpacing: ".12em", fontWeight: 800 }}>RAČUNI KONOBARA</div>
             <div style={{ fontSize: "clamp(22px, 5vw, 30px)", fontWeight: 850, marginTop: 5 }}>{selectedWaiter.name}</div>
             <div style={{ fontSize: 14, opacity: 0.9, marginTop: 4 }}>{formatMoney(waiterReceipts.reduce((sum, order) => sum + (order.obrisano === true ? 0 : parsePrice(order.totalPrice)), 0))}</div>
+          </div>
+
+          <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center", marginBottom: 12 }}>
+            {[
+              { key: "all", label: `Svi (${waiterReceipts.length})` },
+              { key: "pending", label: `Čeka JIKR (${waiterPendingCount})` },
+              { key: "attention", label: `Greška / Provjera (${waiterAttentionCount})` },
+            ].map((chip) => {
+              const active = fiskalFilter === chip.key;
+              return (
+                <button
+                  key={chip.key}
+                  type="button"
+                  onClick={() => setFiskalFilter(chip.key)}
+                  style={{
+                    padding: "7px 12px",
+                    borderRadius: 999,
+                    border: active ? "1.5px solid #176b55" : "1px solid #cbd5e1",
+                    background: active ? "#176b55" : "white",
+                    color: active ? "white" : "#334155",
+                    fontSize: 12,
+                    fontWeight: 800,
+                    cursor: "pointer",
+                  }}
+                >
+                  {chip.label}
+                </button>
+              );
+            })}
+            {waiterPendingCount > 0 && (
+              <button
+                type="button"
+                disabled={bulkChecking}
+                onClick={() => void handleBulkCheckWaiter()}
+                style={{
+                  marginLeft: "auto",
+                  padding: "7px 12px",
+                  borderRadius: 999,
+                  border: "1px solid #F59E0B",
+                  background: "#FEF3C7",
+                  color: "#92400E",
+                  fontSize: 12,
+                  fontWeight: 800,
+                  cursor: bulkChecking ? "wait" : "pointer",
+                }}
+              >
+                {bulkChecking ? "Provjeravam…" : `Provjeri sve (${waiterPendingCount})`}
+              </button>
+            )}
           </div>
         </div>
 
@@ -645,6 +909,84 @@ export default function Konobari() {
                     STORNIRANJE ZATRAŽENO
                   </div>
                 )}
+                {(() => {
+                  const fStatus = resolveFiscalStatus(order);
+                  const fMeta = fiscalStatusMeta(fStatus);
+                  const fsStatus = resolveFiscalStornoStatus(order);
+                  const fsMeta = fiscalStornoMeta(fsStatus);
+                  if (fStatus === FISCAL_STATUS.NONE && !fsMeta) return null;
+                  return (
+                    <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center", marginBottom: 8 }}>
+                      {fStatus !== FISCAL_STATUS.NONE && (
+                        <span style={{
+                          padding: "3px 9px",
+                          borderRadius: 999,
+                          background: fMeta.bg,
+                          border: `1px solid ${fMeta.border}`,
+                          color: fMeta.color,
+                          fontWeight: 800,
+                          fontSize: 11,
+                        }}>
+                          {fStatus === FISCAL_STATUS.COMPLETED ? "✓ " : fStatus === FISCAL_STATUS.PENDING ? "⏳ " : fStatus === FISCAL_STATUS.ERROR || fStatus === FISCAL_STATUS.UNKNOWN ? "⚠ " : ""}
+                          {fMeta.label}{order.fiskalInvoiceNumber ? ` • ${order.fiskalInvoiceNumber}` : order.fiskalInvoiceId > 0 ? ` • #${order.fiskalInvoiceId}` : ""}
+                        </span>
+                      )}
+                      {fsMeta && (
+                        <span style={{
+                          padding: "3px 9px",
+                          borderRadius: 999,
+                          background: fsMeta.bg,
+                          border: `1px solid ${fsMeta.border}`,
+                          color: fsMeta.color,
+                          fontWeight: 800,
+                          fontSize: 11,
+                        }}>
+                          {fsMeta.label}{order.fiskalCorrectiveInvoiceNumber ? ` • ${order.fiskalCorrectiveInvoiceNumber}` : ""}
+                        </span>
+                      )}
+                      {fStatus === FISCAL_STATUS.PENDING && Number(order.fiskalInvoiceId || 0) > 0 && (
+                        <button
+                          type="button"
+                          disabled={fiskalActionOrderId === order.orderId}
+                          onClick={() => void handleCheckFiscalStatus(order)}
+                          style={{ padding: "3px 9px", borderRadius: 999, border: 0, background: "#D97706", color: "white", fontWeight: 800, fontSize: 11, cursor: "pointer" }}
+                        >
+                          {fiskalActionOrderId === order.orderId ? "…" : "Provjeri JIKR"}
+                        </button>
+                      )}
+                      {fsStatus === FISCAL_STORNO_STATUS.PENDING && Number(order.fiskalCorrectiveInvoiceId || 0) > 0 && (
+                        <button
+                          type="button"
+                          disabled={fiskalActionOrderId === order.orderId}
+                          onClick={() => void handleCheckCorrectiveStatus(order)}
+                          style={{ padding: "3px 9px", borderRadius: 999, border: 0, background: "#D97706", color: "white", fontWeight: 800, fontSize: 11, cursor: "pointer" }}
+                        >
+                          {fiskalActionOrderId === order.orderId ? "…" : "Provjeri korekt. JIKR"}
+                        </button>
+                      )}
+                      {fStatus === FISCAL_STATUS.UNKNOWN && (
+                        <button
+                          type="button"
+                          disabled={fiskalActionOrderId === order.orderId}
+                          onClick={() => void handleReconcileFiscal(order)}
+                          style={{ padding: "3px 9px", borderRadius: 999, border: 0, background: "#B91C1C", color: "white", fontWeight: 800, fontSize: 11, cursor: "pointer" }}
+                        >
+                          {fiskalActionOrderId === order.orderId ? "…" : "Provjeri s VG"}
+                        </button>
+                      )}
+                      {fsStatus === FISCAL_STORNO_STATUS.UNKNOWN && (
+                        <button
+                          type="button"
+                          disabled={fiskalActionOrderId === order.orderId}
+                          onClick={() => void handleReconcileFiscalStorno(order)}
+                          style={{ padding: "3px 9px", borderRadius: 999, border: 0, background: "#991B1B", color: "white", fontWeight: 800, fontSize: 11, cursor: "pointer" }}
+                        >
+                          {fiskalActionOrderId === order.orderId ? "…" : "Provjeri storno s VG"}
+                        </button>
+                      )}
+                    </div>
+                  );
+                })()}
                 <div style={{ fontWeight: 800, color: "#173C32", fontSize: 15 }}>{order.orderPersonName}</div>
                 <div style={{ fontSize: 13, color: "#47635a", whiteSpace: "pre-wrap", marginTop: 4 }}>{order.name}</div>
                 <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginTop: 10, flexWrap: "wrap", gap: 8 }}>
@@ -751,6 +1093,11 @@ export default function Konobari() {
                 })}
               </div>
               <div style={{ marginTop: 12, color: "#176B55", fontWeight: 850, fontSize: 17 }}>{formatMoney(parsePrice(stornoTarget.totalPrice))}</div>
+              {isReceiptFiscalizedOrPending(stornoTarget) && (
+                <div style={{ marginTop: 12, padding: "9px 12px", borderRadius: 10, background: "#FEF3C7", border: "1.5px solid #F59E0B", color: "#92400E", fontSize: 12, fontWeight: 750, lineHeight: 1.45 }}>
+                  ⚠ Ovaj račun je fiskalizovan (VG #{stornoTarget.fiskalInvoiceId || "?"}). Prvo će se automatski izdati <b>korektivni račun na VG eFiskal</b>, pa tek onda stornirati u bazi. Ako VG storno ne uspije, račun u bazi ostaje netaknut.
+                </div>
+              )}
               <label style={{ fontSize: 13, fontWeight: 750, color: "#9F2D2D", display: "block", margin: "14px 0 6px" }}>Razlog storniranja *</label>
               <textarea rows={3} value={stornoReason} onChange={e => setStornoReason(e.target.value)} placeholder="Unesite razlog..." disabled={stornoWorking} style={{ width: "100%", padding: "11px 12px", borderRadius: 11, border: "1px solid #d8e4de", background: "white", fontSize: 14, resize: "vertical", boxSizing: "border-box", fontFamily: "inherit", outlineColor: "#1686B6" }} />
               {receiptStockItems(stornoTarget).some((stockItem) => /^[A-Za-z0-9_-]+$/.test(String(stockItem?.[N.STOCK_ITEM_ID] ?? "")) && Number.isInteger(Number(stockItem?.[N.STOCK_ITEM_QUANTITY])) && Number(stockItem[N.STOCK_ITEM_QUANTITY]) > 0) && <fieldset style={{ border: "1px solid #d8e4de", borderRadius: 11, padding: "10px 12px", margin: "12px 0 0", background: "white" }}>

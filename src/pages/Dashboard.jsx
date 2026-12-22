@@ -453,10 +453,10 @@ Kontaktirajte administratora
       </header>
 
       <div className="dashboard-cards" style={{ width: "100%", flex: 1, minHeight: 0, display: "grid", gridTemplateColumns: "repeat(2, minmax(0, 1fr))", gridTemplateRows: "repeat(3, minmax(0, 1fr))", gap: 8 }}>
-        <Card icon="📄✏️" title="Naruči hranu" onClick={() => navigate("/order")} />
-        <Card icon="👨‍🍳" title="Kuhinja" onClick={() => navigate("/kitchen")} />
+        <Card icon="📄✏️" title="Naruči" onClick={() => navigate("/order")} />
+        <Card icon="👨‍🍳" title="Narudžbe" onClick={() => navigate("/kitchen")} />
         <Card icon="📊" title="Statistika" onClick={openStats} />
-        <Card icon="📄" title="Računi" onClick={() => navigate("/Racuni")} />
+        <Card icon="📄" title="Moji računi" onClick={() => navigate("/Racuni")} />
         <Card icon="🧾" title="Obračun artikala" onClick={openAccounting} />
         <Card icon="🍽️" title="Upravljanje menijem" onClick={openAdmin} />
       </div>

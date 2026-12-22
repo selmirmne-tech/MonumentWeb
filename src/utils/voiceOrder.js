@@ -164,11 +164,11 @@ function dynamicConnectors(source, menu) {
       const before = source[index - distance]?.value;
       const after = source[index + distance]?.value;
       if (before != null) {
-        quantityBefore ||= isNumber(before) && !isMeasure(before) && Number(before) <= 99;
+        quantityBefore ||= isNumber(before) && !isMeasure(before) && Number(before) >= 1;
         menuBefore ||= appearsInMenu(before, menuWords);
       }
       if (after != null) {
-        quantityAfter ||= isNumber(after) && !isMeasure(after) && Number(after) <= 99;
+        quantityAfter ||= isNumber(after) && !isMeasure(after) && Number(after) >= 1;
         menuAfter ||= appearsInMenu(after, menuWords);
       }
     }
@@ -309,7 +309,7 @@ function immediateQuantityIndex(source, from, to, direction, used, dynamicSkip) 
     if (dynamicSkip.has(index)) continue;
     const value = source[index].value;
     if (CONNECTORS.has(value) || COUNT_WORDS.has(value) || CONTAINER_WORDS.has(value)) continue;
-    if (isNumber(value) && !isMeasure(value) && Number(value) >= 1 && Number(value) <= 99) return index;
+    if (isNumber(value) && !isMeasure(value) && Number(value) >= 1) return index;
     break;
   }
   return null;
@@ -385,7 +385,7 @@ function quantityNearSpan(source, span, used = new Set()) {
     const distance = index < span.start ? span.start - index : index > span.end ? index - span.end : 0;
     if (!distance || distance > 2 || (index > span.end && distance > 1)) return;
     const value = Number(entry.value);
-    if (value < 1 || value > 99) return;
+    if (value < 1) return;
     if (distance < bestDistance) { found = { index, value }; bestDistance = distance; }
   });
   if (found) used.add(found.index);
@@ -498,7 +498,7 @@ export function resolveVoiceOrder(transcript, menu) {
       matchedSpans.map((entry) => entry.span), usedQuantities);
     const amount = quantity?.value || 1;
     const existing = matches.find((entry) => entry.item === match.item || (entry.item.id != null && entry.item.id === match.item.id));
-    if (existing) existing.quantity = Math.min(99, existing.quantity + amount);
+    if (existing) existing.quantity += amount;
     else matches.push({ item: match.item, quantity: amount });
   }
   const suggestionQuantity = unresolvedSpan ? quantityNearSpan(source, unresolvedSpan, usedQuantities) : 1;
@@ -522,7 +522,7 @@ export function inferVoiceQuantity(transcript, item) {
     const value = source[index].value;
     if (positions.has(index) || !isNumber(value) || isMeasure(value)) continue;
     const quantity = Number(value);
-    if (quantity >= 1 && quantity <= 99) return quantity;
+    if (quantity >= 1) return quantity;
   }
   return 1;
 }

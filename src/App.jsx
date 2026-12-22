@@ -29,6 +29,8 @@ import {
   markOrderNotifiedFromFcm,
   playNewOrderSound,
   showSingleWebNotification,
+  stornoRequestTag,
+  dismissStornoRequestNotification,
 } from "./utils/kitchenNotifications";
 
 const getUser = () => {
@@ -349,6 +351,15 @@ useEffect(() => {
           return;
         }
 
+        if (type === "storno_resolved") {
+          void dismissStornoRequestNotification(payload?.data?.userId, orderId);
+          return;
+        }
+        if (type === "storno_approved") {
+          void dismissStornoRequestNotification(payload?.data?.userId, orderId);
+          void showSingleWebNotification({ title, body, url: "/Racuni", tag: `storno-approved:${orderId}` });
+          return;
+        }
         const isStornoRequest = type === "storno_request" || isStornoRequestTitle(title);
         if (isStornoRequest) {
           const role = user?.titula || user?.role || "";
@@ -362,7 +373,7 @@ useEffect(() => {
             title,
             body: body || "Zatraženo storniranje računa.",
             url: `/konobari?${params.toString()}`,
-            tag: "storno-request",
+            tag: stornoRequestTag(waiterId, orderId),
           });
           return;
         }

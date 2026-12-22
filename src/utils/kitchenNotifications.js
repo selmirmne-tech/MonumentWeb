@@ -1,4 +1,4 @@
-import { get } from "firebase/database";
+import { child, get } from "firebase/database";
 import { usersRestoran } from "../firebase/refs";
 
 const FCM_URL = "https://fcm-server-topaz.vercel.app/api/sendOrderNotification";
@@ -402,5 +402,61 @@ export const sendStornoRequestPush = async ({
     await Promise.allSettled(requests);
   } catch (err) {
     console.warn("STORNO_REQUEST_PUSH_ERROR", err);
+  }
+};
+
+
+export const stornoRequestTag = (userId, orderId) =>
+  userId && orderId ? `storno-request:${userId}:${orderId}` : "storno-request";
+
+export const dismissStornoRequestNotification = async (userId, orderId) => {
+  if (!userId || !orderId || typeof navigator === "undefined" || !("serviceWorker" in navigator)) return;
+  try {
+    const reg = await navigator.serviceWorker.getRegistration("/firebase-messaging-sw.js");
+    if (!reg) return;
+    const tag = stornoRequestTag(userId, orderId);
+    const current = await reg.getNotifications({ tag });
+    current.forEach((notification) => notification.close());
+    // Older request notifications stored the receipt identifiers in their URL.
+    const legacy = await reg.getNotifications({ tag: "storno-request" });
+    legacy.forEach((notification) => {
+      try {
+        const url = new URL(notification.data?.url || "", window.location.origin);
+        if (url.searchParams.get("waiter") === String(userId) &&
+            url.searchParams.get("orderId") === String(orderId)) notification.close();
+      } catch { }
+    });
+  } catch { }
+};
+
+export const sendStornoApprovedPush = async ({ userId, orderId, adminName }) => {
+  if (!userId || !orderId) return;
+  try {
+    const users = await get(usersRestoran());
+    const name = String(adminName || "Administrator").trim() || "Administrator";
+    const requests = [];
+    const sent = new Set();
+    users.forEach((user) => {
+      const data = user.val() || {};
+      const token = typeof data.fcmToken === "string" ? data.fcmToken.trim() : "";
+      if (!token || sent.has(token)) return;
+      let payload;
+      if (user.key === String(userId)) {
+        payload = { title: "Vaš restoran", body: `${name} je odobrio storniranje`, type: "storno_approved" };
+      } else if (data.titula === "Administrator") {
+        payload = { title: "Storniranje završeno", body: "Zahtjev je obrađen", type: "storno_resolved" };
+      } else return;
+      sent.add(token);
+      requests.push(fetch(FCM_URL, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ ...payload, token, userId: String(userId), orderId: String(orderId) }),
+      }).then((response) => {
+        if (!response.ok) console.warn("STORNO_PUSH_FAILED", response.status);
+      }).catch((err) => console.warn("STORNO_PUSH_ERROR", err)));
+    });
+    await Promise.allSettled(requests);
+  } catch (err) {
+    console.warn("STORNO_APPROVED_PUSH_ERROR", err);
   }
 };

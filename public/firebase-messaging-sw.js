@@ -84,6 +84,24 @@ messaging.onBackgroundMessage((payload) => {
     payload?.notification?.body ||
     "Imate novu narudžbu";
 
+  const userId = String(payload?.data?.userId || "");
+  const orderId = String(payload?.data?.orderId || "");
+  if (payload?.data?.type === "storno_resolved") {
+    if (!userId || !orderId) return;
+    return self.registration.getNotifications().then((notifications) => {
+      notifications.forEach((notification) => {
+        if (notification.tag === `storno-request:${userId}:${orderId}`) {
+          notification.close();
+        } else if (notification.tag === "storno-request") {
+          try {
+            const url = new URL(notification.data?.url || "", self.location.origin);
+            if (url.searchParams.get("waiter") === userId &&
+                url.searchParams.get("orderId") === orderId) notification.close();
+          } catch { }
+        }
+      });
+    });
+  }
   const isNewOrder =
     payload?.data?.type === "new_order" ||
     isNewOrderTitle(title);
@@ -98,7 +116,9 @@ messaging.onBackgroundMessage((payload) => {
       ? buildStornoUrl(payload?.data)
       : "/Racuni";
 
-  const tag = isStornoRequest ? "storno-request" : "restaurant-order";
+  const tag = isStornoRequest
+    ? (userId && orderId ? `storno-request:${userId}:${orderId}` : "storno-request")
+    : payload?.data?.type === "storno_approved" ? `storno-approved:${orderId}` : "restaurant-order";
 
   return self.clients
     .matchAll({
@@ -118,6 +138,18 @@ messaging.onBackgroundMessage((payload) => {
         }
       }
 
+      if (payload?.data?.type === "storno_approved" && userId && orderId) {
+        const requests = await self.registration.getNotifications({ tag: `storno-request:${userId}:${orderId}` });
+        requests.forEach((notification) => notification.close());
+        const legacy = await self.registration.getNotifications({ tag: "storno-request" });
+        legacy.forEach((notification) => {
+          try {
+            const url = new URL(notification.data?.url || "", self.location.origin);
+            if (url.searchParams.get("waiter") === userId &&
+                url.searchParams.get("orderId") === orderId) notification.close();
+          } catch { }
+        });
+      }
       try {
         const existing = await self.registration.getNotifications({ tag });
         existing.forEach((n) => n.close());

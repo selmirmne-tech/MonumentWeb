@@ -6,6 +6,7 @@ import * as N from "../firebase/nodes";
 import { sentenceCase } from "./animationText";
 import { useCurrency } from "../contexts/CurrencyContext";
 import { currencySymbol } from "../utils/currency";
+import { taxRateForLabel } from "../utils/fiskalService";
 
 const styles = {
   page: { minHeight: "100vh", width: "100%", boxSizing: "border-box", background: "#f4f7f6", color: "#17231f", padding: "18px clamp(8px, 1.2vw, 20px) 100px", fontFamily: "Inter,system-ui,sans-serif" },
@@ -51,15 +52,35 @@ const parsePrice = (value) => {
   return Number.isFinite(amount) ? amount : null;
 };
 
-const newEntry = (id, item = {}) => ({
-  id,
-  name: String(item?.name || ""),
-  description: String(item?.description || ""),
-  category: String(item?.category || ""),
-  price: String(item?.price ?? "0"),
-  [N.MENU_STANJE]: item?.[N.MENU_STANJE] == null ? "" : String(item[N.MENU_STANJE]),
-  deleted: false,
-});
+const newEntry = (id, item = {}) => {
+  const taxLabel = String(item?.[N.MENU_TAX_LABEL] || "").trim();
+  const taxRate = item?.[N.MENU_TAX_RATE] !== undefined
+    ? Number(item[N.MENU_TAX_RATE])
+    : taxRateForLabel(taxLabel);
+  const uom = String(item?.[N.MENU_UOM] || "kom").trim() || "kom";
+  return {
+    id,
+    name: String(item?.name || ""),
+    description: String(item?.description || ""),
+    category: String(item?.category || ""),
+    price: String(item?.price ?? "0"),
+    [N.MENU_STANJE]: item?.[N.MENU_STANJE] == null ? "" : String(item[N.MENU_STANJE]),
+    [N.MENU_TAX_LABEL]: taxLabel,
+    [N.MENU_TAX_RATE]: Number.isFinite(taxRate) ? taxRate : 0,
+    [N.MENU_UOM]: uom,
+    [N.MENU_FISKAL_UUID]: String(item?.[N.MENU_FISKAL_UUID] || ""),
+    deleted: false,
+  };
+};
+
+function cachedMenuAvailability() {
+  return Object.fromEntries([["food", N.MENU_PODACI], ["drinks", N.MENU_PODACI_PICE], ["firme", N.MENU_PODACI_FIRME]].map(([type, node]) => {
+    try {
+      const cached = JSON.parse(localStorage.getItem("admin-menu-cache:" + N.ROOT_RESTORAN + ":" + node) || "null");
+      return [type, Boolean(cached?.items && Object.keys(cached.items).length)];
+    } catch { return [type, false]; }
+  }));
+}
 
 export default function Admin() {
   const { currency, formatCurrency } = useCurrency();
@@ -70,15 +91,19 @@ export default function Admin() {
   }, []);
   const [entries, setEntries] = useState([]);
   const [menuType, setMenuType] = useState("food");
-  const [menuAvailability, setMenuAvailability] = useState({ food: false, drinks: false });
-  const [menuAvailabilityResolved, setMenuAvailabilityResolved] = useState({ food: false, drinks: false });
-  const [menuShowSettingsResolved, setMenuShowSettingsResolved] = useState({ food: false, drinks: false });
+  const [menuAvailability, setMenuAvailability] = useState(cachedMenuAvailability);
+  const [menuAvailabilityResolved, setMenuAvailabilityResolved] = useState({ food: false, drinks: false, firme: false });
+  const [menuShowSettingsResolved, setMenuShowSettingsResolved] = useState({ food: false, drinks: false, firme: false });
   const [showHrana, setShowHrana] = useState(() => {
     try { return JSON.parse(localStorage.getItem("restoran_menu_display") || "null")?.food ?? null; }
     catch { return null; }
   });
   const [showPice, setShowPice] = useState(() => {
     try { return JSON.parse(localStorage.getItem("restoran_menu_display") || "null")?.drinks ?? null; }
+    catch { return null; }
+  });
+  const [showFirme, setShowFirme] = useState(() => {
+    try { return JSON.parse(localStorage.getItem("restoran_menu_display") || "null")?.firme ?? null; }
     catch { return null; }
   });
   const [loading, setLoading] = useState(true);
@@ -90,14 +115,20 @@ export default function Admin() {
   const [message, setMessage] = useState("");
   const [dialogError, setDialogError] = useState("");
   const [modal, setModal] = useState(null);
-  const [addForm, setAddForm] = useState({ category: "", name: "", description: "", price: "", [N.MENU_STANJE]: "0" });
+  const [addForm, setAddForm] = useState({ category: "", name: "", description: "", price: "", [N.MENU_STANJE]: "0", [N.MENU_TAX_LABEL]: "", [N.MENU_UOM]: "kom" });
   const [editValue, setEditValue] = useState("");
+  const [pdvDraft, setPdvDraft] = useState({ taxLabel: "", uom: "kom" });
   const [bulkAmount, setBulkAmount] = useState("0.1");
   const [bulkDirection, setBulkDirection] = useState(1);
   const [showSuccess, setShowSuccess] = useState(false);
   const [successText, setSuccessText] = useState("");
   const [menuCreateAt, setMenuCreateAt] = useState("");
-  const menuDataNode = menuType === "drinks" ? N.MENU_PODACI_PICE : N.MENU_PODACI;
+  const menuDataNode =
+    menuType === "drinks"
+      ? N.MENU_PODACI_PICE
+      : menuType === "firme"
+        ? N.MENU_PODACI_FIRME
+        : N.MENU_PODACI;
   const menuDataNodeRef = useRef(menuDataNode);
   const menuVersionForWritesRef = useRef(0);
   const dirtyRef = useRef(false);
@@ -115,7 +146,7 @@ export default function Admin() {
     if (item.id.startsWith("new-")) return !item.deleted;
     if (!original) return !item.deleted;
     if (item.deleted) return true;
-    const textChanged = ["name", "category", "description"].some((field) =>
+    const textChanged = ["name", "category", "description", N.MENU_TAX_LABEL, N.MENU_UOM].some((field) =>
       String(item[field] ?? "").trim() !== String(original[field] ?? "").trim());
     const currentPrice = parsePrice(item.price);
     const originalPrice = parsePrice(original.price);
@@ -200,7 +231,7 @@ export default function Admin() {
       const versionKey = String(version || createAt || "0");
       const numericVersion = Number(versionKey);
       if (Number.isFinite(numericVersion)) menuVersionForWritesRef.current = Math.max(menuVersionForWritesRef.current, numericVersion);
-      if (cached && String(cached.version || cached.createAt || "0") === versionKey) return;
+      if (cached && Object.keys(cached.items || {}).length > 0 && String(cached.version || cached.createAt || "0") === versionKey) return;
       if (lastRequestedVersion === versionKey) return;
       lastRequestedVersion = versionKey;
       try {
@@ -269,7 +300,7 @@ export default function Admin() {
 
   useEffect(() => {
     let mounted = true;
-    const previousAvailability = { food: false, drinks: false };
+    const previousAvailability = { food: false, drinks: false, firme: false };
     const menuRef = menuRestoran();
     const listenForMenu = (type, node) => onValue(
       query(child(menuRef, node), orderByKey(), limitToFirst(1)),
@@ -318,12 +349,7 @@ export default function Admin() {
             try {
               const cacheKey = `admin-menu-cache:${N.ROOT_RESTORAN}:${node}`;
               const previous = JSON.parse(localStorage.getItem(cacheKey) || "{}");
-              const items = Object.fromEntries(remoteItems.map((item) => [item.id, {
-                name: item.name,
-                category: item.category,
-                description: item.description,
-                price: parsePrice(item.price),
-              }]));
+              const items = dataSnapshot.val() || {};
               localStorage.setItem(cacheKey, JSON.stringify({
                 ...previous, items, flat: true,
               }));
@@ -341,10 +367,12 @@ export default function Admin() {
 
     const unsubscribeFood = listenForMenu("food", N.MENU_PODACI);
     const unsubscribeDrinks = listenForMenu("drinks", N.MENU_PODACI_PICE);
+    const unsubscribeFirme = listenForMenu("firme", N.MENU_PODACI_FIRME);
     return () => {
       mounted = false;
       unsubscribeFood();
       unsubscribeDrinks();
+      unsubscribeFirme();
     };
   }, []);
 
@@ -363,7 +391,14 @@ export default function Admin() {
       setMenuShowSettingsResolved((current) => current.drinks ? current : { ...current, drinks: true });
       setMessage(`Ne mogu učitati postavku prikaza pića: ${error.message}`);
     });
-    return () => { unsubscribeFood(); unsubscribeDrinks(); };
+    const unsubscribeFirme = onValue(child(menuRestoran(), N.MENU_SHOW_FIRME), (snapshot) => {
+      setShowFirme(typeof snapshot.val() === "boolean" ? snapshot.val() : null);
+      setMenuShowSettingsResolved((current) => ({ ...current, firme: true }));
+    }, (error) => {
+      setMenuShowSettingsResolved((current) => ({ ...current, firme: true }));
+      setMessage("Ne mogu učitati postavku prikaza firmi: " + error.message);
+    });
+    return () => { unsubscribeFood(); unsubscribeDrinks(); unsubscribeFirme(); };
   }, []);
 
   const rebaseUnsavedEntries = (remoteItems) => {
@@ -385,6 +420,9 @@ export default function Admin() {
         category: String(local.category).trim() !== String(original.category).trim() ? local.category : remote.category,
         description: String(local.description).trim() !== String(original.description).trim() ? local.description : remote.description,
         price: fieldWasChanged(local, "price") ? local.price : remote.price,
+        [N.MENU_TAX_LABEL]: fieldWasChanged(local, N.MENU_TAX_LABEL) ? local[N.MENU_TAX_LABEL] : remote[N.MENU_TAX_LABEL],
+        [N.MENU_TAX_RATE]: fieldWasChanged(local, N.MENU_TAX_LABEL) ? local[N.MENU_TAX_RATE] : remote[N.MENU_TAX_RATE],
+        [N.MENU_UOM]: fieldWasChanged(local, N.MENU_UOM) ? local[N.MENU_UOM] : remote[N.MENU_UOM],
       };
     });
 
@@ -396,7 +434,7 @@ export default function Admin() {
       }
       const original = originalItems[local.id];
       if (!original) return;
-      const changed = ["name", "category", "description", "price"]
+      const changed = ["name", "category", "description", "price", N.MENU_TAX_LABEL, N.MENU_UOM]
         .some((field) => fieldWasChanged(local, field));
       if (changed && !remoteById.has(local.id)) {
         merged.push({ ...local, id: "new-" + Date.now() + "-" + Math.random().toString(36).slice(2, 7) });
@@ -429,58 +467,41 @@ export default function Admin() {
   };
 
   const setOrderingVisibility = async (type, value) => {
-    const isFood = type === "food";
-    const previous = isFood ? showHrana : showPice;
+    const setters = { food: setShowHrana, drinks: setShowPice, firme: setShowFirme };
+    const previous = { food: showHrana, drinks: showPice, firme: showFirme };
     if (!value) {
       setCheckingActiveOrders(true);
       try {
-        const activeOrdersSnapshot = await get(ordersRestoran());
-        if (activeOrdersSnapshot.exists()) {
-          setMessage("Završite ili obrišite aktivne narudžbe prije isključivanja hrane ili pića.");
+        if ((await get(ordersRestoran())).exists()) {
+          setMessage("Završite ili obrišite aktivne narudžbe prije isključivanja menija.");
           return;
         }
       } catch (error) {
-        setMessage(`Ne mogu provjeriti aktivne narudžbe: ${error.message}`);
+        setMessage("Ne mogu provjeriti aktivne narudžbe: " + error.message);
         return;
-      } finally {
-        setCheckingActiveOrders(false);
-      }
+      } finally { setCheckingActiveOrders(false); }
     }
-    if (isFood) setShowHrana(value); else setShowPice(value);
-    const nextDisplay = {
-      food: isFood ? value : (showHrana ?? menuAvailability.food),
-      drinks: isFood ? (showPice ?? menuAvailability.drinks) : value,
-    };
-    try { localStorage.setItem("restoran_menu_display", JSON.stringify(nextDisplay)); }
-    catch { /* Local storage is optional. */ }
-    const updates = {
-      [N.MENU_SHOW_FOOD]: nextDisplay.food,
-      [N.MENU_SHOW_DRINKS]: nextDisplay.drinks,
-    };
+    const next = { food: showHrana ?? menuAvailability.food, drinks: showPice ?? menuAvailability.drinks, firme: showFirme ?? menuAvailability.firme, [type]: value };
+    setters[type](value);
     try {
-      await update(menuRestoran(), updates);
+      await update(menuRestoran(), { [N.MENU_SHOW_FOOD]: next.food, [N.MENU_SHOW_DRINKS]: next.drinks, ...(menuAvailability.firme || type === "firme" ? { [N.MENU_SHOW_FIRME]: next.firme } : {}) });
+      try { localStorage.setItem("restoran_menu_display", JSON.stringify(next)); } catch { /* optional */ }
       setMessage("");
     } catch (error) {
-      if (isFood) setShowHrana(previous); else setShowPice(previous);
-      try {
-        localStorage.setItem("restoran_menu_display", JSON.stringify({
-          food: isFood ? (previous ?? menuAvailability.food) : (showHrana ?? menuAvailability.food),
-          drinks: isFood ? (showPice ?? menuAvailability.drinks) : (previous ?? menuAvailability.drinks),
-        }));
-      } catch { /* Local storage is optional. */ }
-      setMessage(`Ne mogu sačuvati postavku menija: ${error.message}`);
+      setters[type](previous[type]);
+      setMessage("Ne mogu sačuvati postavku menija: " + error.message);
     }
   };
 
   useEffect(() => {
-    if (loading || saving || dirty || menuAvailability.food === menuAvailability.drinks) return;
-    const onlyAvailableType = menuAvailability.drinks ? "drinks" : "food";
-    if (menuType !== onlyAvailableType) selectMenuType(onlyAvailableType);
+    if (loading || saving || dirty || menuAvailability[menuType]) return;
+    const availableType = ["food", "drinks", "firme"].find((type) => menuAvailability[type]);
+    if (availableType && menuType !== availableType) selectMenuType(availableType);
   }, [menuAvailability, menuType, loading, saving, dirty]);
 
   const openAddDialog = () => {
     setDialogError("");
-    setAddForm({ category: activeCategory === "Sve" ? "" : activeCategory, name: "", description: "", price: "", [N.MENU_STANJE]: "0" });
+    setAddForm({ category: activeCategory === "Sve" ? "" : activeCategory, name: "", description: "", price: "", [N.MENU_STANJE]: "0", [N.MENU_TAX_LABEL]: "", [N.MENU_UOM]: "kom" });
     setModal({ type: "add" });
   };
 
@@ -495,20 +516,67 @@ export default function Admin() {
     const name = addForm.name.trim();
     const price = parsePrice(addForm.price);
     const stock = menuType === "drinks" ? parsePrice(addForm[N.MENU_STANJE]) : null;
+    const taxLabel = String(addForm[N.MENU_TAX_LABEL] || "").trim();
+    const uom = String(addForm[N.MENU_UOM] || "").trim() || "kom";
     if (!category || !name || price === null || price < 0 || (menuType === "drinks" && (stock === null || stock < 0))) {
       setDialogError(menuType === "drinks"
         ? "Unesi kategoriju, naziv, cijenu i ispravnu količinu na stanju. Vrijednosti ne mogu biti negativne."
         : "Unesi kategoriju, naziv i ispravnu cijenu 0 ili veću.");
       return;
     }
+    if (!taxLabel) {
+      setDialogError("Izaberi PDV stopu za artikal.");
+      return;
+    }
     const id = `new-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
-    const addedEntry = newEntry(id, { ...addForm, category, name, price: price.toFixed(2), ...(menuType === "drinks" ? { [N.MENU_STANJE]: stock } : {}) });
+    const addedEntry = newEntry(id, {
+      ...addForm,
+      category,
+      name,
+      price: price.toFixed(2),
+      [N.MENU_TAX_LABEL]: taxLabel,
+      [N.MENU_TAX_RATE]: taxRateForLabel(taxLabel),
+      [N.MENU_UOM]: uom,
+      ...(menuType === "drinks" ? { [N.MENU_STANJE]: stock } : {}),
+    });
     const saved = await persistMenu([...entries, addedEntry], "Artikal je uspješno dodat.");
     if (saved) {
       setSelectedCategory(category);
       setModal(null);
       showSuccessAnimation("Artikal je dodat");
     }
+  };
+
+  const openPdvEditor = (item) => {
+    setDialogError("");
+    setPdvDraft({
+      taxLabel: String(item[N.MENU_TAX_LABEL] || ""),
+      uom: String(item[N.MENU_UOM] || "kom"),
+    });
+    setModal({ type: "pdv", id: item.id, itemName: item.name || "Artikal" });
+  };
+
+  const confirmPdvEdit = () => {
+    const item = entries.find((entry) => entry.id === modal.id);
+    if (!item) return setModal(null);
+    const taxLabel = String(pdvDraft.taxLabel || "").trim();
+    const uom = String(pdvDraft.uom || "").trim() || "kom";
+    if (!taxLabel) {
+      setDialogError("Izaberi PDV stopu.");
+      return;
+    }
+    const taxRate = taxRateForLabel(taxLabel);
+    if (taxLabel !== item[N.MENU_TAX_LABEL] || uom !== item[N.MENU_UOM]) {
+      const updatedEntries = entries.map((entry) => entry.id === item.id
+        ? { ...entry, [N.MENU_TAX_LABEL]: taxLabel, [N.MENU_TAX_RATE]: taxRate, [N.MENU_UOM]: uom }
+        : entry);
+      setEntries(updatedEntries);
+      const changed = hasPendingChanges(updatedEntries);
+      dirtyRef.current = changed;
+      setDirty(changed);
+      setMessage(changed ? "Imaš izmjene koje još nijesu sačuvane na serveru." : "");
+    }
+    setModal(null);
   };
 
   const openFieldEditor = (item, field) => {
@@ -568,6 +636,14 @@ export default function Admin() {
       const id = item.id.startsWith("new-") ? String(nextId++) : item.id;
       const savedItem = {
         name, category, description: item.description.trim(), price,
+        ...(item[N.MENU_TAX_LABEL] ? {
+          [N.MENU_TAX_LABEL]: item[N.MENU_TAX_LABEL],
+          [N.MENU_TAX_RATE]: Number.isFinite(Number(item[N.MENU_TAX_RATE]))
+            ? Number(item[N.MENU_TAX_RATE])
+            : taxRateForLabel(item[N.MENU_TAX_LABEL]),
+        } : {}),
+        [N.MENU_UOM]: String(item[N.MENU_UOM] || "").trim() || "kom",
+        ...(item[N.MENU_FISKAL_UUID] ? { [N.MENU_FISKAL_UUID]: item[N.MENU_FISKAL_UUID] } : {}),
         ...(menuDataNode === N.MENU_PODACI_PICE && item[N.MENU_STANJE] !== ""
           ? { [N.MENU_STANJE]: parsePrice(item[N.MENU_STANJE]) ?? item[N.MENU_STANJE] }
           : {}),
@@ -591,6 +667,11 @@ export default function Admin() {
             updates[`${path}category`] = category;
             updates[`${path}description`] = savedItem.description;
             updates[`${path}price`] = price;
+            if (savedItem[N.MENU_TAX_LABEL]) {
+              updates[`${path}${N.MENU_TAX_LABEL}`] = savedItem[N.MENU_TAX_LABEL];
+              updates[`${path}${N.MENU_TAX_RATE}`] = savedItem[N.MENU_TAX_RATE];
+            }
+            updates[`${path}${N.MENU_UOM}`] = savedItem[N.MENU_UOM];
           } else {
             const path = `${menuDataNode}/${id}/`;
             if (name !== original.name.trim()) updates[`${path}name`] = name;
@@ -599,6 +680,13 @@ export default function Admin() {
             const originalPrice = parsePrice(original.price);
             if (originalPrice === null || Math.abs(price - originalPrice) > 0.000001) {
               updates[`${path}price`] = price;
+            }
+            if (String(item[N.MENU_TAX_LABEL] || "") !== String(original[N.MENU_TAX_LABEL] || "")) {
+              updates[`${path}${N.MENU_TAX_LABEL}`] = savedItem[N.MENU_TAX_LABEL] || null;
+              updates[`${path}${N.MENU_TAX_RATE}`] = savedItem[N.MENU_TAX_LABEL] ? savedItem[N.MENU_TAX_RATE] : null;
+            }
+            if (savedItem[N.MENU_UOM] !== String(original[N.MENU_UOM] || "kom")) {
+              updates[`${path}${N.MENU_UOM}`] = savedItem[N.MENU_UOM];
             }
           }
         }
@@ -611,6 +699,11 @@ export default function Admin() {
         category: item.category.trim(),
         description: item.description.trim(),
         price: parsePrice(item.price),
+        ...(item[N.MENU_TAX_LABEL] ? {
+          [N.MENU_TAX_LABEL]: item[N.MENU_TAX_LABEL],
+          [N.MENU_TAX_RATE]: Number(item[N.MENU_TAX_RATE]) || 0,
+        } : {}),
+        [N.MENU_UOM]: String(item[N.MENU_UOM] || "kom"),
         ...(menuDataNode === N.MENU_PODACI_PICE && item[N.MENU_STANJE] !== ""
           ? { [N.MENU_STANJE]: parsePrice(item[N.MENU_STANJE]) }
           : {}),
@@ -636,6 +729,12 @@ export default function Admin() {
           category: item.category.trim(),
           description: item.description.trim(),
           price: parsePrice(item.price),
+          ...(item[N.MENU_TAX_LABEL] ? {
+            [N.MENU_TAX_LABEL]: item[N.MENU_TAX_LABEL],
+            [N.MENU_TAX_RATE]: Number(item[N.MENU_TAX_RATE]) || 0,
+          } : {}),
+          [N.MENU_UOM]: String(item[N.MENU_UOM] || "kom"),
+          ...(item[N.MENU_FISKAL_UUID] ? { [N.MENU_FISKAL_UUID]: item[N.MENU_FISKAL_UUID] } : {}),
           ...(menuDataNode === N.MENU_PODACI_PICE && item[N.MENU_STANJE] !== "" ? { [N.MENU_STANJE]: parsePrice(item[N.MENU_STANJE]) } : {}),
         }]));
         localStorage.setItem(`admin-menu-cache:${N.ROOT_RESTORAN}:${menuDataNode}`, JSON.stringify({
@@ -730,8 +829,8 @@ export default function Admin() {
           </div>
         </header>
 
-        {(menuAvailability.food || menuAvailability.drinks) && <nav aria-label="Izbor menija" style={{ ...styles.panel, display: "flex", gap: 8, marginBottom: 12, padding: 7, background: "#edf2ef" }}>
-          {[{ type: "food", label: "HRANA", Icon: Utensils }, { type: "drinks", label: "PIĆE", Icon: Wine }].filter(({ type }) => menuAvailability[type]).map(({ type, label, Icon }) => {
+        {(menuAvailability.food || menuAvailability.drinks || menuAvailability.firme) && <nav aria-label="Izbor menija" style={{ ...styles.panel, display: "flex", gap: 8, marginBottom: 12, padding: 7, background: "#edf2ef", flexWrap: "wrap" }}>
+          {[{ type: "food", label: "HRANA", Icon: Utensils }, { type: "drinks", label: "PIĆE", Icon: Wine }, { type: "firme", label: "FIRME", Icon: Utensils }].filter(({ type }) => menuAvailability[type]).map(({ type, label, Icon }) => {
             const active = menuType === type;
             return (
               <button
@@ -749,11 +848,11 @@ export default function Admin() {
         </nav>}
 
         <section style={{ ...styles.panel, display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12, flexWrap: "wrap", marginBottom: 12, padding: "12px 15px", borderColor: "#b9d8ca", background: "linear-gradient(110deg,#eef8f2,#f5f9f7)" }}>
-          <div><strong style={{ color: "#174d3d", fontSize: 14 }}>Prikaz menija za naručivanje</strong><div style={{ color: "#687974", fontSize: 12, marginTop: 3 }}>Izaberi da li konobari vide hranu, piće ili oboje.</div></div>
+          <div><strong style={{ color: "#174d3d", fontSize: 14 }}>Prikaz menija za naručivanje</strong><div style={{ color: "#687974", fontSize: 12, marginTop: 3 }}>Izaberi da li konobari vide hranu, piće i firme.</div></div>
           <div style={{ display: "flex", gap: 18, flexWrap: "wrap" }}>
-            {[{ type: "food", label: "HRANA", checked: showHrana ?? menuAvailability.food }, { type: "drinks", label: "PIĆE", checked: showPice ?? menuAvailability.drinks }].map(({ type, label, checked }) => (
+            {[{ type: "food", label: "HRANA", checked: showHrana ?? menuAvailability.food }, { type: "drinks", label: "PIĆE", checked: showPice ?? menuAvailability.drinks }, ...(menuAvailability.firme ? [{ type: "firme", label: "FIRME", checked: showFirme ?? menuAvailability.firme }] : [])].map(({ type, label, checked }) => (
               <label key={type} style={{ display: "inline-flex", alignItems: "center", gap: 8, padding: "8px 11px", border: "1px solid #cfe0d8", borderRadius: 11, background: "white", color: "#36584b", fontSize: 13, fontWeight: 800, cursor: "pointer" }}>
-              <input type="checkbox" checked={checked} disabled={saving || checkingActiveOrders || !menuAvailabilityResolved.food || !menuAvailabilityResolved.drinks || !menuShowSettingsResolved.food || !menuShowSettingsResolved.drinks} onChange={(event) => setOrderingVisibility(type, event.target.checked)} />
+              <input type="checkbox" checked={checked} disabled={saving || checkingActiveOrders || !menuAvailabilityResolved.food || !menuAvailabilityResolved.drinks || !menuShowSettingsResolved.food || !menuShowSettingsResolved.drinks || !menuShowSettingsResolved.firme} onChange={(event) => setOrderingVisibility(type, event.target.checked)} />
                 {label}
               </label>
             ))}
@@ -765,7 +864,7 @@ export default function Admin() {
             <div><strong>{entries.filter((item) => !item.deleted).length} artikala</strong></div>
             <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
               <button disabled={loading || saving} style={{ ...styles.button, background: "#176b55", color: "white", borderColor: "#176b55", opacity: loading || saving ? 0.55 : 1 }} onClick={openAddDialog}>＋ Dodaj artikal</button>
-              <button disabled={loading || saving} style={{ ...styles.button, opacity: loading || saving ? 0.55 : 1 }} onClick={() => { setDialogError(""); setModal({ type: "bulk" }); }}>Promjena cijena za sve artikle ({menuType === "food" ? "HRANA" : "PIĆE"})</button>
+              <button disabled={loading || saving} style={{ ...styles.button, opacity: loading || saving ? 0.55 : 1 }} onClick={() => { setDialogError(""); setModal({ type: "bulk" }); }}>Promjena cijena za sve artikle ({menuType === "food" ? "HRANA" : menuType === "drinks" ? "PIĆE" : "FIRME"})</button>
             </div>
           </div>
           <label style={{ ...styles.label, marginTop: 14 }}>Pretraga artikala<input style={styles.input} value={filter} onChange={(event) => setFilter(event.target.value)} placeholder="Pretraži po nazivu, kategoriji ili opisu" /></label>
@@ -790,6 +889,26 @@ export default function Admin() {
                   <button type="button" onClick={() => openFieldEditor(item, "price")} style={{ border: "1px solid #b9d8ca", ...fieldBoxStyle(item, "price", "#eef7f2"), borderRadius: 10, padding: "9px 12px", color: "#174d3d", fontSize: 16, fontWeight: 800, cursor: "pointer" }}><span style={{ marginRight: 8, color: "#829089", fontSize: 10, letterSpacing: ".04em", textTransform: "uppercase" }}>Cijena</span>{formatCurrency(parsePrice(item.price) ?? item.price)}</button>
                   <button type="button" onClick={() => { setDialogError(""); setModal({ type: "delete", id: item.id }); }} style={{ ...styles.button, color: "#a32d31", padding: "8px 11px" }}>Ukloni artikal</button>
                 </div>
+                <button
+                  type="button"
+                  onClick={() => openPdvEditor(item)}
+                  style={{
+                    width: "100%",
+                    borderRadius: 10,
+                    padding: "8px 11px",
+                    fontSize: 12,
+                    fontWeight: 800,
+                    textAlign: "left",
+                    cursor: "pointer",
+                    border: item[N.MENU_TAX_LABEL] ? "1px solid #bedccf" : "1px solid #f59e0b",
+                    background: item[N.MENU_TAX_LABEL] ? "#eef6f2" : "#fffbeb",
+                    color: item[N.MENU_TAX_LABEL] ? "#176b55" : "#b45309",
+                  }}
+                >
+                  {item[N.MENU_TAX_LABEL]
+                    ? `${item[N.MENU_TAX_LABEL] === "VAT_NO" ? "Bez PDV" : `PDV ${item[N.MENU_TAX_RATE]}%`}  •  ${item[N.MENU_UOM] || "kom"}`
+                    : `Unesi PDV *  •  ${item[N.MENU_UOM] || "kom"}  (klikni za izbor)`}
+                </button>
               </article>
             ))}
           </div>
@@ -809,7 +928,7 @@ export default function Admin() {
         </div>}
         {modal && <div role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) setModal(null); }} style={{ position: "fixed", zIndex: 10, inset: 0, background: "#101b17a6", display: "flex", justifyContent: "center", alignItems: "center", padding: 16 }}>
           <section role="dialog" aria-modal="true" aria-labelledby="menu-dialog-title" style={{ width: "100%", maxWidth: 480, maxHeight: "90vh", overflowY: "auto", background: "white", borderRadius: 18, padding: 20, boxShadow: "0 24px 70px #0004" }}>
-            <h2 id="menu-dialog-title" style={{ margin: "0 0 8px", fontSize: 21 }}>{modal.type === "add" ? `Dodaj artikal (${menuType === "food" ? "HRANA" : "PIĆE"})` : modal.type === "bulk" ? `Promjena cijena za sve artikle (${menuType === "food" ? "HRANA" : "PIĆE"})` : modal.type === "delete" ? "Ukloniti artikal?" : modal.itemName}</h2>
+            <h2 id="menu-dialog-title" style={{ margin: "0 0 8px", fontSize: 21 }}>{modal.type === "add" ? `Dodaj artikal (${menuType === "food" ? "HRANA" : menuType === "drinks" ? "PIĆE" : "FIRME"})` : modal.type === "bulk" ? `Promjena cijena za sve artikle (${menuType === "food" ? "HRANA" : menuType === "drinks" ? "PIĆE" : "FIRME"})` : modal.type === "delete" ? "Ukloniti artikal?" : modal.itemName}</h2>
             {modal.type === "add" && <>
               <p style={{ margin: "0 0 14px", color: "#718078", fontSize: 13 }}>Kategorija, naziv i cijena su obavezni. Opis može ostati prazan.</p>
               <div style={{ display: "grid", gap: 11 }}>
@@ -817,7 +936,32 @@ export default function Admin() {
                 <label style={styles.label}>Naziv artikla<input style={styles.input} value={addForm.name} onChange={(event) => setAddForm({ ...addForm, name: event.target.value })} /></label>
                 <label style={styles.label}>Opis<textarea style={{ ...styles.input, minHeight: 72, resize: "vertical" }} value={addForm.description} onChange={(event) => setAddForm({ ...addForm, description: event.target.value })} /></label>
                 <label style={styles.label}>Cijena ({activeCurrencySymbol})<input style={styles.input} inputMode="decimal" value={addForm.price} onChange={(event) => setAddForm({ ...addForm, price: event.target.value })} placeholder="npr. 4,50" /></label>
+                <label style={styles.label}>Jedinica mjere (npr. kom)<input style={styles.input} value={addForm[N.MENU_UOM]} onChange={(event) => setAddForm({ ...addForm, [N.MENU_UOM]: event.target.value })} placeholder="kom" /></label>
+                <label style={styles.label}>PDV stopa *
+                  <select style={styles.input} value={addForm[N.MENU_TAX_LABEL]} onChange={(event) => setAddForm({ ...addForm, [N.MENU_TAX_LABEL]: event.target.value })}>
+                    <option value="">Odaberi PDV stopu…</option>
+                    <option value="VAT_21">PDV 21% (VAT_21)</option>
+                    <option value="VAT_7">PDV 7% (VAT_7)</option>
+                    <option value="VAT_0">PDV 0% (VAT_0)</option>
+                    <option value="VAT_NO">Nije u PDV-u (VAT_NO)</option>
+                  </select>
+                </label>
                 {menuType === "drinks" && <label style={styles.label}>Količina na stanju<input style={styles.input} inputMode="decimal" value={addForm[N.MENU_STANJE]} onFocus={(event) => { if (event.target.value === "0") setAddForm((current) => ({ ...current, [N.MENU_STANJE]: "" })); }} onBlur={(event) => { if (event.target.value === "") setAddForm((current) => ({ ...current, [N.MENU_STANJE]: "0" })); }} onChange={(event) => setAddForm((current) => ({ ...current, [N.MENU_STANJE]: event.target.value }))} placeholder="npr. 10" /></label>}
+              </div>
+            </>}
+            {modal.type === "pdv" && <>
+              <p style={{ margin: "0 0 12px", color: "#718078", fontSize: 13 }}>Izaberite PDV stopu i jedinicu mjere za fiskalizaciju.</p>
+              <div style={{ display: "grid", gap: 11 }}>
+                <label style={styles.label}>Jedinica mjere (npr. kom)<input style={styles.input} value={pdvDraft.uom} onChange={(event) => setPdvDraft((cur) => ({ ...cur, uom: event.target.value }))} placeholder="kom" /></label>
+                <label style={styles.label}>PDV stopa *
+                  <select style={styles.input} value={pdvDraft.taxLabel} onChange={(event) => setPdvDraft((cur) => ({ ...cur, taxLabel: event.target.value }))}>
+                    <option value="">Odaberi PDV stopu…</option>
+                    <option value="VAT_21">PDV 21% (VAT_21)</option>
+                    <option value="VAT_7">PDV 7% (VAT_7)</option>
+                    <option value="VAT_0">PDV 0% (VAT_0)</option>
+                    <option value="VAT_NO">Nije u PDV-u (VAT_NO)</option>
+                  </select>
+                </label>
               </div>
             </>}
             {modal.type === "bulk" && <>
@@ -838,6 +982,7 @@ export default function Admin() {
               {modal.type === "add" && <button type="button" style={{ ...styles.button, background: "#176b55", color: "white" }} onClick={confirmAdd}>Dodaj artikal</button>}
               {modal.type === "bulk" && <button type="button" style={{ ...styles.button, background: "#176b55", color: "white" }} onClick={applyBulk}>Primijeni na sve</button>}
               {modal.type === "edit" && <button type="button" style={{ ...styles.button, background: "#176b55", color: "white" }} onClick={confirmEdit}>Primijeni</button>}
+              {modal.type === "pdv" && <button type="button" style={{ ...styles.button, background: "#176b55", color: "white" }} onClick={confirmPdvEdit}>Primijeni</button>}
               {modal.type === "delete" && <button type="button" style={{ ...styles.button, background: "#a32d31", color: "white" }} onClick={confirmRemove}>Ukloni artikal</button>}
             </div>
           </section>

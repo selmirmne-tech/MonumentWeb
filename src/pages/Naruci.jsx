@@ -11,6 +11,7 @@ import { useCurrency } from "../contexts/CurrencyContext";
 
 const MENU_CACHE_KEY = "restoran_menu";
 const MENU_DATE_KEY = "restoran_menu_date";
+const MENU_COMPLETE_KEY = "restoran_menu_complete_v2";
 const MENU_DISPLAY_CACHE_KEY = "restoran_menu_display";
 const menuVersion = (value) => {
   const match = String(value || "").match(/^(\d{1,2})[-./](\d{1,2})[-./](\d{4})/);
@@ -60,7 +61,7 @@ const readCurrentMenu = (data, menuNode = "Podaci") => {
   if (data?.[menuNode] && typeof data[menuNode] === "object") {
     return { items: data[menuNode], version: String(data.createAtMillis || data.createAt || "flat-menu"), createAt: String(data.createAt || "") };
   }
-  if (menuNode === "Podaci1") return { items: {}, version: String(data?.createAtMillis || data?.createAt || "empty"), createAt: String(data?.createAt || "") };
+  if (menuNode === "Podaci1" || menuNode === N.MENU_PODACI_FIRME) return { items: {}, version: String(data?.createAtMillis || data?.createAt || "empty"), createAt: String(data?.createAt || "") };
   const dated = Object.entries(data || {})
     .filter(([key, value]) => key !== "createAt" && key !== "createAtMillis" && value?.Podaci)
     .sort(([a], [b]) => menuVersion(b) - menuVersion(a));
@@ -108,7 +109,7 @@ const categoryRef = useRef(null);
 const resetMenuTypeScrollRef = useRef(false);
 const cartHistoryOpenRef = useRef(false);
 const allMenuRef = useRef([]);
-const displayFlagsRef = useRef({ food: true, drinks: true });
+const displayFlagsRef = useRef({ food: true, drinks: true, firme: true });
 const speechRecognitionRef = useRef(null);
 const voiceTranscriptRef = useRef("");
 const voiceRecognitionErrorRef = useRef("");
@@ -192,10 +193,11 @@ useEffect(() => {
   let queuedVersion = null;
   let unsubscribeFoodFlag = () => {};
   let unsubscribeDrinksFlag = () => {};
+  let unsubscribeFirmeFlag = () => {};
   let unsubscribeVersion = () => {};
   let unsubscribeCreateAt = () => {};
-  const liveFlagRevision = { food: 0, drinks: 0 };
-  const liveFlagValues = { food: null, drinks: null };
+  const liveFlagRevision = { food: 0, drinks: 0, firme: 0 };
+  const liveFlagValues = { food: null, drinks: null, firme: null };
   const menuRef = menuRestoran();
   let cached = null;
   try { cached = getMenuCache(); } catch { cached = null; }
@@ -204,40 +206,49 @@ useEffect(() => {
   try {
     allMenuRef.current = (cached || []).map((item) => {
       const type = item.menuType || "food";
-      const sourceId = item.sourceId || String(item.id).replace(/^(food|drinks):/, "");
+      const sourceId = item.sourceId || String(item.id).replace(/^(food|drinks|firme):/, "");
       return { ...item, sourceId, menuType: type, id: `${type}:${sourceId}` };
     });
   } catch { allMenuRef.current = []; }
   try {
     const savedFlags = JSON.parse(localStorage.getItem(MENU_DISPLAY_CACHE_KEY) || "null");
     displayFlagsRef.current = savedFlags && typeof savedFlags === "object"
-      ? { food: savedFlags.food !== false, drinks: savedFlags.drinks !== false }
+      ? { food: savedFlags.food !== false, drinks: savedFlags.drinks !== false, firme: savedFlags.firme !== false }
       : {
         food: allMenuRef.current.some((item) => item.menuType === "food"),
         drinks: allMenuRef.current.some((item) => item.menuType === "drinks"),
+        firme: allMenuRef.current.some((item) => item.menuType === "firme"),
       };
   } catch {
     displayFlagsRef.current = {
       food: allMenuRef.current.some((item) => item.menuType === "food"),
       drinks: allMenuRef.current.some((item) => item.menuType === "drinks"),
+        firme: allMenuRef.current.some((item) => item.menuType === "firme"),
     };
   }
-  let lastSyncedDisplayFlags = { ...displayFlagsRef.current };
 
   const applyVisibleMenu = () => {
     if (!mounted) return;
     const list = allMenuRef.current.filter((item) =>
-      item.menuType === "food" ? displayFlagsRef.current.food : displayFlagsRef.current.drinks);
+      item.menuType === "food"
+        ? displayFlagsRef.current.food
+        : item.menuType === "drinks"
+          ? displayFlagsRef.current.drinks
+          : displayFlagsRef.current.firme);
     setMenu(list);
     const currentItems = new Map(list.map((item) => [item.id, item]));
     setSelectedItems((current) => current.filter((id) => currentItems.has(id)));
     setCart((current) => Object.fromEntries(Object.entries(current)
       .filter(([id]) => currentItems.has(id))
       .map(([id, cartItem]) => [id, { ...currentItems.get(id), qty: cartItem.qty }])));
-    const hasFood = list.some((item) => item.menuType === "food");
-    const hasDrinks = list.some((item) => item.menuType === "drinks");
-    if (hasDrinks && !hasFood) { setMenuType("drinks"); setCategory("All"); }
-    else if (hasFood && !hasDrinks) { setMenuType("food"); setCategory("All"); }
+    const availableTypes = ["food", "drinks", "firme"].filter((t) => list.some((item) => item.menuType === t));
+    if (availableTypes.length > 0) {
+      setMenuType((current) => {
+        if (availableTypes.includes(current)) return current;
+        setCategory("All");
+        return availableTypes[0];
+      });
+    }
     try { localStorage.setItem(MENU_DISPLAY_CACHE_KEY, JSON.stringify(displayFlagsRef.current)); }
     catch { /* The live menu remains available if browser storage is disabled. */ }
   };
@@ -245,116 +256,88 @@ useEffect(() => {
   applyVisibleMenu();
   if (allMenuRef.current.length) setLoading(false);
 
-  const syncMenu = async (version) => {
+  // The shared menu version controls downloads. Visibility flags only filter the cache.
+  const syncMenu = async (rawVersion) => {
     if (!mounted) return;
+    const version = rawVersion || "empty";
     if (syncing) { queuedVersion = version; return; }
-    syncing = true;
+    let complete = false;
     try {
-      const [foodFlagSnapshot, drinksFlagSnapshot] = await Promise.all([
-        get(child(menuRef, N.MENU_SHOW_FOOD)),
-        get(child(menuRef, N.MENU_SHOW_DRINKS)),
+      complete = localStorage.getItem(MENU_COMPLETE_KEY) === "1"
+        && localStorage.getItem(MENU_CACHE_KEY) !== null;
+    } catch { /* Storage may be unavailable. */ }
+    if (complete && lastVersion.current === version) {
+      setLoading(false);
+      return;
+    }
+    syncing = true;
+    const previousVersion = lastVersion.current;
+    try {
+      const [foodSnapshot, drinksSnapshot, firmeSnapshot] = await Promise.all([
+        get(child(menuRef, N.MENU_PODACI)),
+        get(child(menuRef, N.MENU_PODACI_PICE)),
+        get(child(menuRef, N.MENU_PODACI_FIRME)),
       ]);
       if (!mounted) return;
-      const foodFlag = typeof foodFlagSnapshot.val() === "boolean" ? foodFlagSnapshot.val() : null;
-      const drinksFlag = typeof drinksFlagSnapshot.val() === "boolean" ? drinksFlagSnapshot.val() : null;
-      const latestFoodFlag = () => liveFlagRevision.food > 0 ? liveFlagValues.food : foodFlag;
-      const latestDrinksFlag = () => liveFlagRevision.drinks > 0 ? liveFlagValues.drinks : drinksFlag;
-      const offline = typeof navigator !== "undefined" && navigator.onLine === false;
-      const explicitlyAllOff = (latestFoodFlag() === false && latestDrinksFlag() === false)
-        || (offline && !displayFlagsRef.current.food && !displayFlagsRef.current.drinks);
-
-      if (explicitlyAllOff) {
-        displayFlagsRef.current = { food: false, drinks: false };
-        applyVisibleMenu();
-        lastSyncedDisplayFlags = { food: false, drinks: false };
-        if (version) {
-          lastVersion.current = version;
-          saveMenuCache(allMenuRef.current, version);
-        }
-        setLoading(false);
-      } else if (version && lastVersion.current === version && allMenuRef.current.length) {
-        displayFlagsRef.current = {
-          food: latestFoodFlag() ?? (offline ? displayFlagsRef.current.food : allMenuRef.current.some((item) => item.menuType === "food")),
-          drinks: latestDrinksFlag() ?? (offline ? displayFlagsRef.current.drinks : allMenuRef.current.some((item) => item.menuType === "drinks")),
-        };
-        applyVisibleMenu();
-        lastSyncedDisplayFlags = { ...displayFlagsRef.current };
-        setLoading(false);
-      } else {
-        const [foodSnapshot, drinksSnapshot] = await Promise.all([
-          get(child(menuRef, N.MENU_PODACI)),
-          get(child(menuRef, "Podaci1")),
-        ]);
+      let legacyFood = {};
+      let legacyDrinks = {};
+      if (!foodSnapshot.exists()) {
+        const rootSnapshot = await get(menuRef);
         if (!mounted) return;
-        let legacyFood = {};
-        let legacyDrinks = {};
-        if (!foodSnapshot.exists() && foodFlag !== false) {
-          const rootSnapshot = await get(menuRef);
-          if (!mounted) return;
-          const parsedFood = readCurrentMenu(rootSnapshot.exists() ? rootSnapshot.val() : {}, "Podaci");
-          const parsedDrinks = readCurrentMenu(rootSnapshot.exists() ? rootSnapshot.val() : {}, "Podaci1");
-          legacyFood = parsedFood.items || {};
-          legacyDrinks = parsedDrinks.items || {};
-        }
-        const foodItems = foodSnapshot.exists() ? foodSnapshot.val() || {} : legacyFood;
-        const drinksItems = drinksSnapshot.exists() ? drinksSnapshot.val() || {} : legacyDrinks;
-        const allItems = [
-          ...Object.entries(foodItems).map(([sourceId, item]) => ({ ...item, id: `food:${sourceId}`, sourceId, menuType: "food" })),
-          ...Object.entries(drinksItems).map(([sourceId, item]) => ({ ...item, id: `drinks:${sourceId}`, sourceId, menuType: "drinks" })),
-        ];
-        displayFlagsRef.current = {
-          food: latestFoodFlag() ?? Object.keys(foodItems).length > 0,
-          drinks: latestDrinksFlag() ?? Object.keys(drinksItems).length > 0,
-        };
-        const displaySettingsChanged = displayFlagsRef.current.food !== lastSyncedDisplayFlags.food
-          || displayFlagsRef.current.drinks !== lastSyncedDisplayFlags.drinks;
-        allMenuRef.current = allItems;
-        applyVisibleMenu();
-        saveMenuCache(allItems, version || "empty");
-        if (lastVersion.current && lastVersion.current !== version && !displaySettingsChanged) {
-          const dateSnapshot = await get(child(menuRef, N.MENU_CREATE_AT));
-          if (!mounted) return;
-          const createAt = String(dateSnapshot.val() || "");
-          alert(`Novi meni je preuzet!${createAt ? `\n${createAt}` : ""}`);
-        }
-        lastSyncedDisplayFlags = { ...displayFlagsRef.current };
-        lastVersion.current = version || "empty";
-        setLoading(false);
+        const root = rootSnapshot.exists() ? rootSnapshot.val() : {};
+        legacyFood = readCurrentMenu(root, "Podaci").items || {};
+        legacyDrinks = readCurrentMenu(root, "Podaci1").items || {};
+      }
+      const foodItems = foodSnapshot.exists() ? foodSnapshot.val() || {} : legacyFood;
+      const drinksItems = drinksSnapshot.exists() ? drinksSnapshot.val() || {} : legacyDrinks;
+      const firmeItems = firmeSnapshot.exists() ? firmeSnapshot.val() || {} : {};
+      const allItems = [
+        ...Object.entries(foodItems).map(([sourceId, item]) => ({ ...item, id: "food:" + sourceId, sourceId, menuType: "food" })),
+        ...Object.entries(drinksItems).map(([sourceId, item]) => ({ ...item, id: "drinks:" + sourceId, sourceId, menuType: "drinks" })),
+        ...Object.entries(firmeItems).map(([sourceId, item]) => ({ ...item, id: "firme:" + sourceId, sourceId, menuType: "firme" })),
+      ];
+      allMenuRef.current = allItems;
+      for (const key of ["food", "drinks", "firme"]) {
+        displayFlagsRef.current[key] = typeof liveFlagValues[key] === "boolean"
+          ? liveFlagValues[key] : allItems.some((item) => item.menuType === key);
+      }
+      applyVisibleMenu();
+      try {
+        saveMenuCache(allItems, version);
+        localStorage.setItem(MENU_COMPLETE_KEY, "1");
+      } catch (error) { console.warn("MENU CACHE SAVE ERROR:", error); }
+      lastVersion.current = version;
+      if (previousVersion && previousVersion !== "empty" && previousVersion !== version) {
+        alert("Novi meni je preuzet!");
       }
     } catch (error) {
-      if (!mounted) return;
       console.error("MENU LOAD ERROR:", error);
-      if (!allMenuRef.current.length) setMenu([]);
-      setLoading(false);
     } finally {
       syncing = false;
-      if (mounted && queuedVersion && queuedVersion !== lastVersion.current) {
+      if (mounted) {
+        setLoading(false);
         const nextVersion = queuedVersion;
         queuedVersion = null;
-        syncMenu(nextVersion);
+        if (nextVersion && nextVersion !== lastVersion.current) syncMenu(nextVersion);
       }
     }
   };
 
-  const subscribeFlag = (node, isFood) => onValue(child(menuRef, node), (snapshot) => {
+  const subscribeFlag = (node, key) => onValue(child(menuRef, node), (snapshot) => {
     if (!mounted) return;
     const value = snapshot.val();
     const enabled = typeof value === "boolean" ? value
       : (typeof navigator !== "undefined" && navigator.onLine === false
-        ? displayFlagsRef.current[isFood ? "food" : "drinks"]
-        : allMenuRef.current.some((item) => item.menuType === (isFood ? "food" : "drinks")));
-    const flagKey = isFood ? "food" : "drinks";
-    liveFlagRevision[flagKey] += 1;
-    liveFlagValues[flagKey] = enabled;
-    displayFlagsRef.current = { ...displayFlagsRef.current, [isFood ? "food" : "drinks"]: enabled };
-    lastSyncedDisplayFlags = { ...displayFlagsRef.current };
+        ? displayFlagsRef.current[key]
+        : allMenuRef.current.some((item) => item.menuType === key));
+    liveFlagRevision[key] += 1;
+    liveFlagValues[key] = typeof value === "boolean" ? value : null;
+    displayFlagsRef.current = { ...displayFlagsRef.current, [key]: enabled };
     applyVisibleMenu();
-    // If the guest has no local menu yet (for example, both types were disabled
-    // on first visit), enabling either type must load the current menu once.
-    if (enabled && allMenuRef.current.length === 0) syncMenu(lastVersion.current);
   }, (error) => console.error("MENU DISPLAY SETTING ERROR:", error));
-  unsubscribeFoodFlag = subscribeFlag(N.MENU_SHOW_FOOD, true);
-  unsubscribeDrinksFlag = subscribeFlag(N.MENU_SHOW_DRINKS, false);
+  unsubscribeFoodFlag = subscribeFlag(N.MENU_SHOW_FOOD, "food");
+  unsubscribeDrinksFlag = subscribeFlag(N.MENU_SHOW_DRINKS, "drinks");
+  unsubscribeFirmeFlag = subscribeFlag(N.MENU_SHOW_FIRME, "firme");
 
   get(child(menuRef, N.MENU_CREATE_AT_MILLIS)).then((initialVersion) => {
     if (!mounted) return;
@@ -379,6 +362,7 @@ useEffect(() => {
     mounted = false;
     unsubscribeFoodFlag();
     unsubscribeDrinksFlag();
+    unsubscribeFirmeFlag();
     unsubscribeVersion();
     unsubscribeCreateAt();
   };
@@ -393,14 +377,16 @@ useEffect(() => {
   // ==========================
 
 
-const categories = useMemo(()=>[
+const categories = useMemo(() => [
   "All",
   ...new Set(
     menu.filter((item) => item.menuType === menuType)
-    .map(i=>i.category)
-    .filter(Boolean)
-  )
+      .map((item) => String(item.category || "").trim())
+      .filter(Boolean)
+  ),
 ], [menu, menuType]);
+
+const activeCategory = categories.includes(category) ? category : "All";
 
 const activeMenu = useMemo(() => menu.filter((item) => item.menuType === menuType), [menu, menuType]);
 
@@ -431,7 +417,7 @@ const selectMenuType = (type) => {
 
   const filteredMenu =
 
-    category==="All"
+    activeCategory === "All"
 
     ?
 
@@ -568,14 +554,14 @@ const openCart = () => {
   if (!matches?.length) return;
   const added = matches.map(({ item, quantity }) => ({
     item,
-    quantity: Math.max(1, Math.min(99, Number(quantity) || 1)),
+    quantity: Math.max(1, Number(quantity) || 1),
   }));
   setSelectedItems((current) => [...new Set([...current, ...added.map(({ item }) => item.id)])]);
   setCart((current) => {
     const next = { ...current };
     for (const { item, quantity } of added) {
       const previousQuantity = current[item.id]?.qty ?? (selectedItems.includes(item.id) ? 1 : 0);
-      next[item.id] = { ...current[item.id], ...item, qty: Math.min(99, previousQuantity + quantity) };
+      next[item.id] = { ...current[item.id], ...item, qty: previousQuantity + quantity };
     }
     return next;
   });
@@ -599,7 +585,7 @@ const processVoiceTranscript = (transcript) => {
   const resolved = resolveVoiceOrder(text, menu);
   if (resolved.matches.length) addVoiceMatches(resolved.matches, { showSuccess: !resolved.suggestions.length });
   if (resolved.suggestions.length) {
-    const quantity = Math.max(1, Math.min(99, Number(resolved.suggestionQuantity) || inferVoiceQuantity(text)));
+    const quantity = Math.max(1, Number(resolved.suggestionQuantity) || inferVoiceQuantity(text));
     const candidates = resolved.suggestions.map(({ item }) => ({ item, quantity }));
     setVoiceCandidateQuantities(Object.fromEntries(candidates.map(({ item }) => [item.id, quantity])));
     setVoiceSelectedCandidateId(null);
@@ -725,7 +711,7 @@ const closeVoicePanel = () => {
 const changeVoiceCandidateQuantity = (itemId, delta) => {
   setVoiceCandidateQuantities((current) => ({
     ...current,
-    [itemId]: Math.max(1, Math.min(99, (Number(current[itemId]) || 1) + delta)),
+    [itemId]: Math.max(1, (Number(current[itemId]) || 1) + delta),
   }));
 };
 
@@ -894,7 +880,7 @@ const confirmOrder = async () => {
         description: String(item.description || ""),
         qty: Number(item.qty),
         price: Number(item.price).toFixed(2),
-        menuType: item.menuType === "drinks" ? "drinks" : "food",
+        menuType: item.menuType === "drinks" ? "drinks" : item.menuType === "firme" ? "firme" : "food",
     })).sort((a, b) => JSON.stringify(a).localeCompare(JSON.stringify(b)));
     const signature = JSON.stringify({
         userId: user.uid,
@@ -1019,6 +1005,28 @@ const confirmOrder = async () => {
             stockItems: items
                 .filter((item) => item.menuType === "drinks" && item.sourceId != null)
                 .map((item) => ({ menuItemId: String(item.sourceId), quantity: Number(item.qty) })),
+
+            [N.FISKAL_ITEMS]: items.map((item) => {
+                const unitPrice = Math.round((Number(String(item.price ?? 0).replace(",", ".")) || 0) * 100) / 100;
+                const qty = Math.max(1, Number(item.qty) || 1);
+                return {
+                    menuItemId: item.sourceId != null ? String(item.sourceId) : "",
+                    menuNode:
+                        item.menuType === "drinks"
+                            ? N.MENU_PODACI_PICE
+                            : item.menuType === "firme"
+                                ? N.MENU_PODACI_FIRME
+                                : N.MENU_PODACI,
+                    name: String(item.name || ""),
+                    uom: String(item[N.MENU_UOM] || "kom"),
+                    ...(item[N.MENU_TAX_LABEL] ? { taxLabel: String(item[N.MENU_TAX_LABEL]) } : {}),
+                    ...(item[N.MENU_TAX_RATE] !== undefined ? { taxRate: Number(item[N.MENU_TAX_RATE]) } : {}),
+                    ...(item[N.MENU_FISKAL_UUID] ? { fiskalArticleUuid: String(item[N.MENU_FISKAL_UUID]) } : {}),
+                    unitPrice,
+                    quantity: qty,
+                    totalAmount: Math.round(unitPrice * qty * 100) / 100,
+                };
+            }),
 
             addittionalInfo: note.trim()
         };
@@ -1146,9 +1154,15 @@ pb-40
 
 {/* IZBOR MENIJA I KATEGORIJE */}
 
-{menu.length > 0 && <div className="sticky top-0 z-50 mb-6 bg-black/95 py-3 backdrop-blur-xl">
-  {menu.some((item) => item.menuType === "food") && menu.some((item) => item.menuType === "drinks") && <div className="mb-2 flex gap-2 px-1">
-    {[{ type: "food", label: "HRANA" }, { type: "drinks", label: "PIĆE" }].map((option) => <button
+{menu.length > 0 && (() => {
+  const menuTabs = [
+    { type: "food", label: "HRANA" },
+    { type: "drinks", label: "PIĆE" },
+    { type: "firme", label: "FIRME" },
+  ].filter((option) => menu.some((item) => item.menuType === option.type));
+  return <div className="sticky top-0 z-50 mb-6 bg-black/95 py-3 backdrop-blur-xl">
+  {menuTabs.length > 1 && <div className="mb-2 flex gap-2 px-1">
+    {menuTabs.map((option) => <button
       key={option.type}
       type="button"
       onClick={() => selectMenuType(option.type)}
@@ -1183,7 +1197,7 @@ className="flex min-w-0 flex-1 gap-3 overflow-x-auto"
           whitespace-nowrap
 
           ${
-            category===c
+            activeCategory===c
 
             ?
 
@@ -1219,7 +1233,8 @@ className="flex min-w-0 flex-1 gap-3 overflow-x-auto"
       <Mic size={18} aria-hidden="true" />
     </button>
   </div>
-      </div>}
+      </div>;
+})()}
 	  
 	  
 	 
