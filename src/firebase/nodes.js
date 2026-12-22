@@ -3,7 +3,7 @@
 //ROOT_RESTORAN PROMENI
 //DATUM APK I TO JE TO
 //AUTOLOGIN U RAR FAJLU! 
-export const ROOT_RESTORAN = "ELAN";
+export const ROOT_RESTORAN = "PARK";
 export const APP_SETTINGS = "AppSettings";
 export const CURRENCY = "currency";
 export const KITCHEN_ORDERS_TOGETHER = "kitchenOrdersTogether";
